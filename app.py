@@ -35,6 +35,7 @@ LIMIT = 6_000_000
 PASSWORD_ITERATIONS = 600_000
 SESSION_TTL = 8 * 60 * 60
 SESSIONS = {}
+SESSION_IDENTITIES = {}
 SESSIONS_LOCK = threading.Lock()
 GEOCODE_LOCK = threading.Lock()
 LAST_GEOCODE_REQUEST = 0.0
@@ -50,6 +51,8 @@ def initialize():
         columns = {row[1] for row in db.execute("PRAGMA table_info(alerts)")}
         if "details" not in columns:
             db.execute("ALTER TABLE alerts ADD COLUMN details TEXT NOT NULL DEFAULT ''")
+        if "owner_email" not in columns:
+            db.execute("ALTER TABLE alerts ADD COLUMN owner_email TEXT NOT NULL DEFAULT ''")
         db.execute("""CREATE TABLE IF NOT EXISTS photos (
             alert_id TEXT NOT NULL REFERENCES alerts(id), position INTEGER NOT NULL,
             jpeg BLOB NOT NULL, PRIMARY KEY(alert_id, position)
@@ -61,6 +64,11 @@ def initialize():
         )""")
         db.execute("""CREATE TABLE IF NOT EXISTS emergency_contacts (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, whatsapp TEXT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS app_users (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+            password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
+            created TEXT NOT NULL
         )""")
         account = db.execute("SELECT whatsapp FROM users WHERE id=1").fetchone()
         if account:
@@ -304,12 +312,21 @@ class Handler(BaseHTTPRequestHandler):
             if expiry and expiry > time.time():
                 return token
             SESSIONS.pop(token, None)
+            SESSION_IDENTITIES.pop(token, None)
         return None
 
-    def create_session(self):
+    def session_identity(self):
+        token = self.session_token()
+        if not token:
+            return None
+        with SESSIONS_LOCK:
+            return SESSION_IDENTITIES.get(token)
+
+    def create_session(self, identity):
         token = secrets.token_urlsafe(32)
         with SESSIONS_LOCK:
             SESSIONS[token] = time.time() + SESSION_TTL
+            SESSION_IDENTITIES[token] = identity
         allowed = urlsplit(ALLOWED_ORIGIN)
         secure = "; Secure" if ALLOWED_ORIGIN and (
             self.headers.get("Host") == allowed.netloc
@@ -351,54 +368,97 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, (ROOT / "static" / name).read_bytes(), mime + "; charset=utf-8")
             return
         if path == "/api/session":
-            authenticated = self.session_token() is not None
+            identity = self.session_identity()
+            authenticated = False
             account = None
             contacts = []
-            if authenticated:
-                with closing(sqlite3.connect(DB)) as db:
-                    row = db.execute("SELECT email, whatsapp FROM users WHERE id=1").fetchone()
-                    contacts = [
-                        {"id": contact_id, "name": name, "whatsapp": whatsapp}
-                        for contact_id, name, whatsapp in db.execute(
-                            "SELECT id,name,whatsapp FROM emergency_contacts ORDER BY name"
-                        )
-                    ]
-                if row:
-                    try:
-                        local_number, _ = normalize_whatsapp(row[1])
-                    except ValueError:
-                        local_number = row[1]
-                    account = {"email": row[0], "whatsapp": local_number}
+            if identity is not None:
+                authenticated = True
+                if identity["role"] == "admin":
+                    with closing(sqlite3.connect(DB)) as db:
+                        row = db.execute("SELECT email, whatsapp FROM users WHERE id=1").fetchone()
+                        contacts = [
+                            {"id": contact_id, "name": name, "whatsapp": whatsapp}
+                            for contact_id, name, whatsapp in db.execute(
+                                "SELECT id,name,whatsapp FROM emergency_contacts ORDER BY name"
+                            )
+                        ]
+                    if row:
+                        try:
+                            local_number, _ = normalize_whatsapp(row[1])
+                        except ValueError:
+                            local_number = row[1]
+                        account = {"email": row[0], "whatsapp": local_number}
+                    else:
+                        authenticated = False
                 else:
-                    authenticated = False
+                    with closing(sqlite3.connect(DB)) as db:
+                        row = db.execute(
+                            "SELECT name,email FROM app_users WHERE id=?",
+                            (identity["id"],),
+                        ).fetchone()
+                    if row:
+                        account = {"name": row[0], "email": row[1]}
+                    else:
+                        authenticated = False
             self.reply(200, {
-                "authenticated": authenticated,
+                "authenticated": authenticated, 
                 "setup_required": not has_account(),
                 "setup_key_required": bool(ALLOWED_ORIGIN),
+                "role": identity["role"] if identity is not None else None,
                 "account": account,
                 "contacts": contacts,
                 "whatsapp_mode": "cloud_api" if whatsapp_cloud_configured() else "manual",
             })
             return
+        if path == "/api/users":
+            identity = self.session_identity()
+            if identity is None or identity["role"] != "admin":
+                self.reply(403, {"error": "Solo el administrador puede consultar usuarios"})
+                return
+            with closing(sqlite3.connect(DB)) as db:
+                users = [
+                    {"id": row[0], "name": row[1], "email": row[2], "created": row[3]}
+                    for row in db.execute(
+                        "SELECT id,name,email,created FROM app_users ORDER BY created DESC"
+                    )
+                ]
+            self.reply(200, users)
+            return
         if path != "/api/alertas" and not path.startswith("/api/foto/"):
             self.reply(404, {"error": "Recurso no encontrado"})
             return
-        if self.session_token() is None:
+        identity = self.session_identity()
+        if identity is None:
             self.reply(401, {"error": "Inicia sesión para continuar"})
             return
         with closing(sqlite3.connect(DB)) as db:
             db.row_factory = sqlite3.Row
             if path == "/api/alertas":
-                rows = [dict(row) for row in db.execute("""
+                query = """
                     SELECT alerts.*, (SELECT COUNT(*) FROM photos WHERE alert_id = alerts.id) count
-                    FROM alerts WHERE kind IN ('posible','amenaza','panico') ORDER BY created DESC LIMIT 100
-                """)]
+                    FROM alerts WHERE kind IN ('posible','amenaza','panico')
+                """
+                params = ()
+                if identity["role"] != "admin":
+                    query += " AND owner_email=?"
+                    params = (identity["email"],)
+                query += " ORDER BY created DESC LIMIT 100"
+                rows = [dict(row) for row in db.execute("""
+                    """ + query, params)]
                 self.reply(200, rows)
                 return
             parts = path.split("/")
             if len(parts) == 5 and parts[1:3] == ["api", "foto"] and parts[4] in {"0", "1", "2"}:
-                row = db.execute("SELECT jpeg FROM photos WHERE alert_id=? AND position=?",
-                                 (parts[3], parts[4])).fetchone()
+                photo_query = """
+                    SELECT photos.jpeg FROM photos JOIN alerts ON alerts.id=photos.alert_id
+                    WHERE photos.alert_id=? AND photos.position=?
+                """
+                params = (parts[3], parts[4])
+                if identity["role"] != "admin":
+                    photo_query += " AND alerts.owner_email=?"
+                    params += (identity["email"],)
+                row = db.execute(photo_query, params).fetchone()
                 if row:
                     self.reply(200, row["jpeg"], "image/jpeg")
                     return
@@ -408,8 +468,42 @@ class Handler(BaseHTTPRequestHandler):
         if not self.guard():
             return
         path = urlsplit(self.path).path
+        identity = self.session_identity()
+        if path == "/api/users":
+            if identity is None or identity["role"] != "admin":
+                self.reply(403, {"error": "Solo el administrador puede gestionar usuarios"})
+                return
+            try:
+                payload = self.read_payload()
+                name = payload["name"].strip()
+                email = payload["email"].strip().lower()
+                password = payload["password"]
+                if (not name or len(name) > 80
+                        or len(email) > 254
+                        or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
+                        or not isinstance(password, str) or not 8 <= len(password) <= 128):
+                    raise ValueError()
+            except (ValueError, TypeError, AttributeError, KeyError, json.JSONDecodeError):
+                self.reply(400, {"error": "Revisa nombre, correo y contraseña (8 caracteres mínimo)"})
+                return
+            salt = secrets.token_bytes(16)
+            user_id = secrets.token_hex(16)
+            try:
+                with closing(sqlite3.connect(DB)) as db, db:
+                    db.execute(
+                        "INSERT INTO app_users (id,name,email,password_salt,password_hash,created) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (user_id, name, email, salt.hex(),
+                         password_digest(password, salt).hex(),
+                         datetime.now(timezone.utc).isoformat()),
+                    )
+            except sqlite3.IntegrityError:
+                self.reply(409, {"error": "Ya existe una cuenta con ese correo"})
+                return
+            self.reply(201, {"id": user_id, "name": name, "email": email})
+            return
         if path == "/api/geocode":
-            if self.session_token() is None:
+            if identity is None:
                 self.reply(401, {"error": "Inicia sesión para consultar la dirección"})
                 return
             try:
@@ -439,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"address": address})
             return
         if path == "/api/emergency-contacts":
-            if self.session_token() is None:
+            if identity is None or identity["role"] != "admin":
                 self.reply(401, {"error": "Inicia sesión para administrar contactos"})
                 return
             try:
@@ -459,7 +553,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(400, {"error": "Nombre o número de WhatsApp inválido"})
             return
         if path == "/api/whatsapp/location":
-            if self.session_token() is None:
+            if identity is None or identity["role"] != "admin":
                 self.reply(401, {"error": "Inicia sesión para compartir ubicación"})
                 return
             try:
@@ -486,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if path == "/api/whatsapp/contact":
-            if self.session_token() is None:
+            if identity is None or identity["role"] != "admin":
                 self.reply(401, {"error": "Inicia sesión para enviar una alerta"})
                 return
             try:
@@ -563,7 +657,9 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "Revisa el correo, la contraseña (8 caracteres mínimo) y el número internacional de WhatsApp"
                 })
                 return
-            self.reply(201, {"authenticated": True}, headers=self.create_session())
+            self.reply(201, {"authenticated": True}, headers=self.create_session({
+                "role": "admin", "id": "1", "email": email,
+            }))
             return
         if path == "/api/login":
             try:
@@ -577,6 +673,15 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT password_salt,password_hash FROM users WHERE id=1 AND email=?",
                         (email,),
                     ).fetchone()
+                    identity = {"role": "admin", "id": "1", "email": email}
+                    if row is None:
+                        row = db.execute(
+                            "SELECT id,password_salt,password_hash FROM app_users WHERE email=?",
+                            (email,),
+                        ).fetchone()
+                        if row:
+                            identity = {"role": "user", "id": row[0], "email": email}
+                            row = (row[1], row[2])
                 if not row or not hmac.compare_digest(
                     password_digest(password, bytes.fromhex(row[0])).hex(), row[1]
                 ):
@@ -585,13 +690,14 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, AttributeError, KeyError, json.JSONDecodeError):
                 self.reply(400, {"error": "Datos de inicio de sesión inválidos"})
                 return
-            self.reply(200, {"authenticated": True}, headers=self.create_session())
+            self.reply(200, {"authenticated": True}, headers=self.create_session(identity))
             return
         if path == "/api/logout":
             token = self.session_token()
             if token:
                 with SESSIONS_LOCK:
                     SESSIONS.pop(token, None)
+                    SESSION_IDENTITIES.pop(token, None)
             self.reply(200, {"authenticated": False}, headers={
                 "Set-Cookie": "alarma_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
             })
@@ -599,8 +705,8 @@ class Handler(BaseHTTPRequestHandler):
         if path != "/api/alertas":
             self.reply(404, {"error": "Recurso no encontrado"})
             return
-        token = self.session_token()
-        if token is None:
+        identity = self.session_identity()
+        if identity is None:
             self.reply(401, {"error": "Inicia sesión para enviar alertas"})
             return
         try:
@@ -609,6 +715,9 @@ class Handler(BaseHTTPRequestHandler):
             if (len(alert_id) != 36 or any(c not in "0123456789abcdef-" for c in alert_id)
                     or kind not in {"posible", "amenaza", "panico"}):
                 raise ValueError()
+            if identity["role"] != "admin" and kind != "panico":
+                self.reply(403, {"error": "Las cuentas de usuario solo pueden enviar pánico manual"})
+                return
             address = payload["address"].strip()
             if len(address) > 250:
                 raise ValueError()
@@ -638,16 +747,28 @@ class Handler(BaseHTTPRequestHandler):
             with db:
                 insert = db.execute("""
                     INSERT OR IGNORE INTO alerts
-                    (id,created,kind,address,lat,lon,delivery,details)
-                    VALUES (?,?,?,?,?,?,?,?)
+                    (id,created,kind,address,lat,lon,delivery,details,owner_email)
+                    VALUES (?,?,?,?,?,?,?,?,?)
                 """, (alert_id, datetime.now(timezone.utc).isoformat(),
-                      kind, address, lat, lon, "Procesando avisos", details))
+                      kind, address, lat, lon, "Procesando avisos", details,
+                      identity["email"]))
                 created = insert.rowcount == 1
                 if created:
                     db.executemany("INSERT INTO photos VALUES (?,?,?)",
                                    [(alert_id, index, photo) for index, photo in enumerate(photos)])
             if created:
-                status = deliver(kind, address, lat, lon, details, account[0], account[1])
+                if identity["role"] == "admin":
+                    status = deliver(kind, address, lat, lon, details, account[0], account[1])
+                else:
+                    subject = "Alerta de pánico de usuario"
+                    maps = f"https://www.google.com/maps?q={lat},{lon}" if lat is not None else ""
+                    dashboard = ALLOWED_ORIGIN or os.environ.get("RENDER_EXTERNAL_URL", "")
+                    alert_details = f"{identity['email']}: pánico. Revisa capturas en {dashboard or 'el panel de administración'}"
+                    results = [
+                        deliver_email(subject, address, maps, account[0], alert_details),
+                        deliver_whatsapp(subject, address, maps, account[1], alert_details),
+                    ]
+                    status = " · ".join(results)
                 with db:
                     db.execute("UPDATE alerts SET delivery=? WHERE id=?", (status, alert_id))
             else:
@@ -657,7 +778,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self.guard():
             return
-        if self.session_token() is None:
+        identity = self.session_identity()
+        if identity is None or identity["role"] != "admin":
             self.reply(401, {"error": "Inicia sesión para administrar contactos"})
             return
         match = re.fullmatch(r"/api/emergency-contacts/([0-9a-f]{32})", urlsplit(self.path).path)
@@ -687,12 +809,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self.guard():
             return
-        if self.session_token() is None:
+        identity = self.session_identity()
+        if identity is None:
             self.reply(401, {"error": "Inicia sesión para eliminar evidencias"})
             return
         path = urlsplit(self.path).path
         contact_match = re.fullmatch(r"/api/emergency-contacts/([0-9a-f]{32})", path)
         if contact_match:
+            if identity["role"] != "admin":
+                self.reply(403, {"error": "Solo el administrador puede eliminar contactos"})
+                return
             with closing(sqlite3.connect(DB)) as db, db:
                 deleted = db.execute(
                     "DELETE FROM emergency_contacts WHERE id=?",
@@ -704,6 +830,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"deleted": True})
             return
         if path == "/api/fotos":
+            if identity["role"] != "admin":
+                self.reply(403, {"error": "Solo el administrador puede eliminar todo el historial"})
+                return
             with closing(sqlite3.connect(DB)) as db, db:
                 deleted_photos = db.execute("DELETE FROM photos").rowcount
                 deleted_alerts = db.execute("DELETE FROM alerts").rowcount
@@ -716,6 +845,15 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             alert_id = match.group(1)
             with closing(sqlite3.connect(DB)) as db:
+                if identity["role"] != "admin":
+                    owned = db.execute(
+                        "SELECT 1 FROM alerts WHERE id=? AND owner_email=?",
+                        (alert_id, identity["email"]),
+                    ).fetchone()
+                    if not owned:
+                        self.reply(404, {"error": "Alerta no encontrada"})
+                        return
+            with closing(sqlite3.connect(DB)) as db, db:
                 deleted_photos = db.execute(
                     "DELETE FROM photos WHERE alert_id=?", (alert_id,)
                 ).rowcount

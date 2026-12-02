@@ -12,6 +12,7 @@
 <div class="brand"><span class="mark" aria-hidden="true">＋</span> Alerta IA</div>
 <div class="session-controls">
 <span class="local">Monitor local</span>
+<span class="contact" id="roleBadge" hidden></span>
 <span class="contact" id="alertRecipient" hidden></span>
 <button id="logout" type="button" hidden>Cerrar sesión</button>
 </div>
@@ -41,44 +42,27 @@
 </section>
 </main>
 <main id="appView" hidden>
-<section class="heading"><h1>Monitoreo de seguridad</h1><p>La cámara, el micrófono y la detección de voz se inician automáticamente al iniciar sesión.</p></section>
-<div class="layout">
+<section class="heading"><h1 id="dashboardTitle">Monitoreo de seguridad</h1><p id="dashboardIntro">La cámara, el micrófono y la detección de voz se inician automáticamente al iniciar sesión.</p></section>
+<div class="layout admin-only" id="adminLayout">
 <section class="card camera">
 <div class="section-head"><div><span class="eyebrow">LIVE FEED / 01</span><h2>Cámara en vivo</h2></div><span id="camState">Apagada</span></div>
-<div class="viewer"><video id="video" muted playsinline></video><canvas id="overlay"></canvas><p id="placeholder">Cámara apagada</p></div>
+<div class="camera-pair">
+<div><h3>Seguimiento de cuerpo y manos</h3>
+<div class="viewer tracking-viewer" id="trackingViewer"><video id="video" muted playsinline></video><canvas id="overlay"></canvas><p id="placeholder">Cámara apagada</p></div>
+</div>
+<div><h3>Vista normal</h3>
+<div class="viewer"><video id="plainVideo" muted playsinline></video><p id="plainCameraPlaceholder" class="plain-placeholder">Cámara apagada</p></div>
+</div>
+</div>
 <div class="controls">
 <button id="camera">Activar cámara</button><button id="mic">Activar micrófono</button>
 <label class="level" for="level">Nivel de audio <meter id="level" min="0" max="1" value="0"></meter></label>
 </div>
-<p class="hint" id="tracking" role="status">La cámara se activa automáticamente al iniciar sesión y requiere permiso del navegador.</p>
+<p class="hint" id="tracking" role="status">Encuadra a la persona de cabeza a pies para ver el esqueleto completo.</p>
 <button id="speech" type="button">Activar detección de amenazas por voz</button>
 <p class="hint" id="speechStatus" role="status">Se inicia automáticamente. Chrome puede procesar audio mediante su servicio; solo se guarda el texto coincidente, no grabaciones. Requiere dos detecciones de frases de amenaza en 8 segundos para confirmar.</p>
 </section>
-<section class="card actions">
-<div class="hud-title"><span class="eyebrow">SISTEMA LOCAL // ALERTA IA</span><h2>Panel de monitoreo</h2></div>
-<div class="hud-dials" aria-label="Estado de sensores">
-<div class="hud-readout" id="camIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-core"></span></div><strong>CAM</strong><small id="camIndicatorText">Apagada</small><small class="freshness" id="camFreshness">Sin lecturas</small></div>
-<div class="hud-readout" id="gpsIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-cross"></span></div><strong>GPS</strong><small id="gpsIndicatorText">Inactivo</small><small class="freshness" id="gpsFreshness">Sin lecturas</small></div>
-<div class="hud-readout" id="audioIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-wave"></span></div><strong>AUDIO</strong><small id="audioIndicatorText">Inactivo</small><small class="freshness" id="audioFreshness">Sin lecturas</small></div>
-</div>
-<div class="alarm-panel">
-<h3>ALERTA / ALARMA</h3>
-<p id="alarmState" class="alarm-readout" data-state="off" role="status" aria-live="polite">EN ESPERA</p>
-<p id="voiceConfirmation" class="confirm-readout">Voz: esperando detección.</p>
-<p id="motionConfirmation" class="confirm-readout">Movimiento: esperando detección.</p>
-<p class="hint detection-help">Voz: requiere 2 frases configuradas en 8 s. Cámara: busca un movimiento rápido de muñeca hacia otra persona en 6 lecturas durante 700 ms. “Sin amenaza confirmada” significa que esos patrones no se han cumplido; no garantiza que el entorno sea seguro.</p>
-<button id="panic" class="panic" type="button">ACTIVAR PÁNICO MANUAL</button>
-<p class="hint" id="panicStatus" role="status">La alarma automática se activa tras confirmar dos frases de amenaza en 8 segundos o movimiento rápido sostenido de una persona hacia otra; se apaga 1 segundo después de la última detección. La alarma manual permanece activa hasta apagarla.</p>
-<button id="stopAlarm" class="panic-stop" type="button" hidden>Desactivar alarma</button>
-<button id="shareLocation" type="button">ENVIAR UBICACIÓN POR WHATSAPP</button>
-<button id="copyMessage" type="button">COPIAR MENSAJE Y UBICACIÓN</button>
-<a class="call-emergency" href="tel:911">LLAMAR AL 911 · ECUADOR</a>
-<p class="mode-indicator" id="whatsappMode">WhatsApp: comprobando modo de envío…</p>
-<p class="hint" id="shareStatus" role="status" aria-live="polite">Se informará si el envío requiere confirmación manual en WhatsApp.</p>
-<button id="runDiagnostics" type="button">VERIFICAR SENSORES · SIN ENVIAR ALERTA</button>
-<ul id="diagnosticResults" class="diagnostic-results" hidden></ul>
-</div>
-<div class="location-panel">
+<div class="location-panel admin-only" id="adminLocation">
 <h3>UBICACIÓN / MAPA</h3>
 <label for="address">Dirección del lugar</label>
 <input id="address" maxlength="250" placeholder="Esperando ubicación..." readonly aria-live="polite">
@@ -94,7 +78,65 @@
 <iframe id="liveMap" title="Mapa de tu ubicación actual" loading="lazy" hidden></iframe>
 <a id="openMap" href="#" target="_blank" rel="noopener noreferrer" hidden>Abrir mi ubicación actual en Google Maps</a>
 </div>
-<p class="hint map-note">La dirección aproximada se consulta en OpenStreetMap; para ello se envían las coordenadas. © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>.</p>
+<p class="hint map-note admin-only">La dirección aproximada se consulta en OpenStreetMap; para ello se envían las coordenadas. © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>.</p>
+<section class="card actions">
+<div class="hud-title"><span class="eyebrow">SISTEMA LOCAL // ALERTA IA</span><h2>Panel de monitoreo</h2></div>
+<div class="hud-dials" aria-label="Estado de sensores">
+<div class="hud-readout" id="camIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-core"></span></div><strong>CAM</strong><small id="camIndicatorText">Apagada</small><small class="freshness" id="camFreshness">Sin lecturas</small></div>
+<div class="hud-readout" id="gpsIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-cross"></span></div><strong>GPS</strong><small id="gpsIndicatorText">Inactivo</small><small class="freshness" id="gpsFreshness">Sin lecturas</small></div>
+<div class="hud-readout" id="audioIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-wave"></span></div><strong>AUDIO</strong><small id="audioIndicatorText">Inactivo</small><small class="freshness" id="audioFreshness">Sin lecturas</small></div>
+</div>
+<div class="alarm-panel">
+<h3>ALERTA / ALARMA</h3>
+<p id="alarmState" class="alarm-readout" data-state="off" role="status" aria-live="polite">EN ESPERA</p>
+<p id="voiceConfirmation" class="confirm-readout">Voz: esperando detección.</p>
+<p id="motionConfirmation" class="confirm-readout">Movimiento: esperando detección.</p>
+<p class="hint detection-help">Voz: requiere 2 frases configuradas en 8 s. Cámara: sigue brazos y manos; requiere 2 movimientos rápidos de brazo hacia otra persona en 1,5 s. Un golpe único o una persona fuera de cuadro puede no detectarse. “Sin amenaza confirmada” no garantiza que el entorno sea seguro.</p>
+<button id="panic" class="panic" type="button">ACTIVAR PÁNICO MANUAL</button>
+<p class="hint" id="panicStatus" role="status">La alarma automática se activa tras confirmar dos frases de amenaza en 8 segundos o dos movimientos rápidos de brazo hacia otra persona en 1,5 segundos; se apaga 1 segundo después de la última detección. La alarma manual permanece activa hasta apagarla.</p>
+<button id="stopAlarm" class="panic-stop" type="button" hidden>Desactivar alarma</button>
+<button id="shareLocation" type="button">ENVIAR UBICACIÓN POR WHATSAPP</button>
+<button id="copyMessage" type="button">COPIAR MENSAJE Y UBICACIÓN</button>
+<a class="call-emergency" href="tel:911">LLAMAR AL 911 · ECUADOR</a>
+<p class="mode-indicator" id="whatsappMode">WhatsApp: comprobando modo de envío…</p>
+<p class="hint" id="shareStatus" role="status" aria-live="polite">Se informará si el envío requiere confirmación manual en WhatsApp.</p>
+<button id="runDiagnostics" type="button">VERIFICAR SENSORES · SIN ENVIAR ALERTA</button>
+<ul id="diagnosticResults" class="diagnostic-results" hidden></ul>
+</div>
+<section class="card admin-only user-management">
+<div class="section-head"><h2>Cuentas de usuario</h2></div>
+<p class="hint">Solo el administrador puede crear cuentas. Los usuarios pueden enviar pánico y verán su cámara y ubicación en su propio dispositivo.</p>
+<form id="userForm" class="contact-form">
+<div class="contact-field"><label for="newUserName">Nombre</label><input id="newUserName" maxlength="80" required></div>
+<div class="contact-field"><label for="newUserEmail">Correo</label><input id="newUserEmail" type="email" maxlength="254" required></div>
+<div class="contact-field"><label for="newUserPassword">Contraseña inicial</label><input id="newUserPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></div>
+<button type="submit">Crear usuario</button>
+</form>
+<p id="adminUserStatus" class="hint" role="status" aria-live="polite"></p>
+<div id="userList"><p>Cargando usuarios…</p></div>
+</section>
+<section id="userView" class="user-view" hidden>
+<div class="card">
+<div class="section-head"><div><span class="eyebrow">CÁMARA DEL DISPOSITIVO</span><h2>Vista normal en vivo</h2></div><span id="userCamState">Apagada</span></div>
+<div class="viewer"><video id="userVideo" muted playsinline></video><p id="userCameraPlaceholder">Cámara apagada</p></div>
+<p class="hint">La cámara se muestra en este dispositivo. El administrador recibe capturas y ubicación cuando se activa el pánico; no se transmite video continuo.</p>
+<div class="panic-panel">
+<h3>Necesito ayuda</h3>
+<button id="userPanic" class="panic" type="button">ENVIAR ALERTA DE PÁNICO</button>
+<button id="userStopAlarm" class="panic-stop" type="button" hidden>Apagar alarma local</button>
+<p id="userStatus" class="hint" role="status" aria-live="polite">Al activar pánico se guardarán capturas y se enviará la ubicación al administrador.</p>
+</div>
+<div class="location-panel">
+<h3>Mi ubicación en vivo</h3>
+<label for="userAddress">Dirección actual</label>
+<input id="userAddress" maxlength="250" readonly placeholder="Esperando permiso de ubicación…">
+<p id="userLocationStatus" class="hint" role="status">Permite la ubicación para mostrar la dirección.</p>
+<div id="userMapPlaceholder" class="map-placeholder"><span>MAPA EN ESPERA</span></div>
+<iframe id="userMap" title="Mapa de tu ubicación actual" loading="lazy" hidden></iframe>
+<a id="userOpenMap" href="#" target="_blank" rel="noopener noreferrer" hidden>Abrir ubicación en Google Maps</a>
+</div>
+</div>
+</section>
 <h3>Contactos de emergencia</h3>
 <p class="hint" id="primaryContactInfo">La cuenta principal recibe los avisos antes que los contactos secundarios.</p>
 <form id="contactForm" class="contact-form">
@@ -115,7 +157,7 @@
 <button id="retry" hidden>Reintentar guardado</button>
 </section>
 </div>
-<section class="card history">
+<section class="card history admin-only">
 <div class="section-head">
 <h2>Historial y evidencias</h2>
 <div class="history-controls">

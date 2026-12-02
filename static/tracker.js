@@ -2,7 +2,11 @@ const cdn = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
 const model = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 const handModel = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-const visible = point => point && point.visibility >= 0.55;
+const visible = point => {
+  if (!point) return false;
+  const confidence = point.visibility ?? point.presence;
+  return confidence === undefined || (Number.isFinite(confidence) && confidence >= 0.35);
+};
 const clamp = value => Math.max(0, Math.min(1, value));
 const threatPhrases = [
   /\bte voy a (?:matar|golpear|pegar|hacer dano|lastimar|apu[nñ]alar|disparar|romper)\b/,
@@ -42,8 +46,13 @@ export async function loadTracker() {
 
 export function posesToTracks(poses, previous, elapsed) {
   return poses.flatMap(pose => {
-    const shoulders = [pose[11], pose[12]];
-    const points = pose.filter(visible);
+    const landmarks = pose.map(point =>
+      visible(point) && Number.isFinite(point.x) && Number.isFinite(point.y)
+        && point.x >= 0 && point.x <= 1 && point.y >= 0 && point.y <= 1
+        ? point
+        : null);
+    const shoulders = [landmarks[11], landmarks[12]];
+    const points = landmarks.filter(Boolean);
     if (!shoulders.every(visible) || points.length < 6) return [];
     const [left, right] = shoulders;
     const center = {x: (left.x + right.x) / 2, y: (left.y + right.y) / 2};
@@ -51,10 +60,13 @@ export function posesToTracks(poses, previous, elapsed) {
     const nearest = previous.reduce((best, track) =>
       !best || distance(center, track.center) < distance(center, best.center) ? track : best, null);
     const prior = nearest && distance(nearest.center, center) < scale * 0.8 ? nearest : null;
-    const wrists = [pose[15], pose[16]].map(wrist =>
-      wrist && Number.isFinite(wrist.x) && Number.isFinite(wrist.y) ? wrist : null);
-    const elbows = [pose[13], pose[14]].map(elbow =>
-      elbow && Number.isFinite(elbow.x) && Number.isFinite(elbow.y) ? elbow : null);
+    const wrists = [landmarks[15], landmarks[16]];
+    const elbows = [landmarks[13], landmarks[14]];
+    const arms = [
+      [landmarks[11], landmarks[13], landmarks[15]],
+      [landmarks[12], landmarks[14], landmarks[16]],
+    ].map(arm => arm.map(point =>
+      visible(point) ? point : null));
     const speed = wrists.map((wrist, index) => {
       const old = prior?.wrists[index];
       if (!old || !wrist || elapsed < 0.04 || elapsed > 0.5) return 0;
@@ -70,7 +82,7 @@ export function posesToTracks(poses, previous, elapsed) {
       };
     });
     return [{
-      center, wrists, elbows, speed, velocity, scale,
+      center, wrists, elbows, arms, landmarks, speed, velocity, scale,
       box: {
         left: clamp(Math.min(...points.map(p => p.x)) - 0.045),
         top: clamp(Math.min(...points.map(p => p.y)) - 0.045),
@@ -79,6 +91,16 @@ export function posesToTracks(poses, previous, elapsed) {
       },
     }];
   });
+}
+
+export function updateIncidentEvents(state, detected, now, windowMs, rearmMs) {
+  const events = state.events.filter(timestamp => now - timestamp < windowMs);
+  let lastEvent = state.lastEvent;
+  if (detected && !state.active && now - lastEvent >= rearmMs) {
+    events.push(now);
+    lastEvent = now;
+  }
+  return {events, active: detected, lastEvent};
 }
 
 export function possibleIncident(tracks) {
@@ -133,11 +155,97 @@ const handConnections = [
   [13, 17], [0, 17], [17, 18], [18, 19], [19, 20],
 ];
 
-export function drawHands(ctx, hands, red = false, debug = false, clear = true) {
+const poseConnections = [
+  [11, 12], [11, 13], [13, 15], [15, 17], [15, 19], [15, 21], [17, 19],
+  [12, 14], [14, 16], [16, 18], [16, 20], [16, 22], [18, 20],
+  [11, 23], [12, 24], [23, 24], [23, 25], [24, 26], [25, 27], [26, 28],
+  [27, 29], [28, 30], [29, 31], [30, 32], [27, 31], [28, 32],
+];
+const poseLandmarkIndices = [...new Set(poseConnections.flat())];
+
+export function drawPose(ctx, tracks) {
+  const {width, height} = ctx.canvas;
+  ctx.save();
+  ctx.lineWidth = Math.max(2, width / 320);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = '#38bdf8';
+  ctx.fillStyle = ctx.strokeStyle;
+
+  for (const track of tracks) {
+    const points = (track.landmarks || []).map(point => point && ({
+      x: point.x * width,
+      y: point.y * height,
+    }));
+    ctx.beginPath();
+    for (const [from, to] of poseConnections) {
+      if (!points[from] || !points[to]) continue;
+      ctx.moveTo(points[from].x, points[from].y);
+      ctx.lineTo(points[to].x, points[to].y);
+    }
+    ctx.stroke();
+    const leftEar = points[7];
+    const rightEar = points[8];
+    const nose = points[0];
+    const leftShoulder = points[11];
+    const rightShoulder = points[12];
+    let headCenterX;
+    let headCenterY;
+    let headRadiusX;
+    let headRadiusY;
+    if (leftEar && rightEar) {
+      const earDistance = Math.hypot(leftEar.x - rightEar.x, leftEar.y - rightEar.y);
+      headCenterX = (leftEar.x + rightEar.x) / 2;
+      headCenterY = (leftEar.y + rightEar.y) / 2;
+      headRadiusX = earDistance * 0.75;
+      headRadiusY = earDistance * 0.9;
+    } else if (nose && leftShoulder && rightShoulder) {
+      const shoulderWidth = Math.hypot(
+        leftShoulder.x - rightShoulder.x,
+        leftShoulder.y - rightShoulder.y,
+      );
+      headCenterX = nose.x;
+      headCenterY = nose.y;
+      headRadiusX = shoulderWidth * 0.24;
+      headRadiusY = shoulderWidth * 0.32;
+    }
+    if (headCenterX !== undefined) {
+      ctx.beginPath();
+      ctx.ellipse(
+        headCenterX,
+        headCenterY,
+        headRadiusX,
+        headRadiusY,
+        0,
+        0,
+        Math.PI * 2,
+      );
+      ctx.stroke();
+      if (leftShoulder && rightShoulder) {
+        ctx.beginPath();
+        ctx.moveTo(headCenterX, headCenterY + headRadiusY);
+        ctx.lineTo((leftShoulder.x + rightShoulder.x) / 2,
+                   (leftShoulder.y + rightShoulder.y) / 2);
+        ctx.stroke();
+      }
+    }
+    for (const index of poseLandmarkIndices) {
+      const point = points[index];
+      if (!point) continue;
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, ctx.lineWidth, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+export function drawHands(ctx, hands, debug = false, clear = true) {
   const {width, height} = ctx.canvas;
   if (clear) ctx.clearRect(0, 0, width, height);
   ctx.lineWidth = Math.max(2, width / 350);
-  ctx.strokeStyle = red ? '#ff405b' : '#4be9cc';
+  ctx.strokeStyle = '#38bdf8';
   ctx.fillStyle = debug ? '#ff2d55' : ctx.strokeStyle;
   const radius = ctx.lineWidth * 1.5;
 

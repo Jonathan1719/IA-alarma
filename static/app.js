@@ -1,9 +1,12 @@
 import {
-  loadTracker, posesToTracks, possibleIncident, containsThreatPhrase, drawHands,
-} from './tracker.js?v=hand-frame-sync-9';
+  loadTracker, posesToTracks, possibleIncident, containsThreatPhrase,
+  drawPose, drawHands, updateIncidentEvents,
+} from './tracker.js?v=full-body-skeleton-14';
 
 const byId = id => document.getElementById(id);
 const video = byId('video');
+const plainVideo = byId('plainVideo');
+const userVideo = byId('userVideo');
 const overlay = byId('overlay');
 const paint = overlay.getContext('2d');
 const processedFrame = document.createElement('canvas');
@@ -14,14 +17,18 @@ const titles = {posible: 'Posible agresión', amenaza: 'Amenaza verbal', panico:
 const authForm = byId('authForm');
 let setupRequired = false;
 let registrationKeyRequired = false;
+let currentRole;
+let currentEmail;
 let whatsappRecipient;
 let camera, microphone, audioContext, detector, detectorPromise, cameraRun = 0;
 let cameraStarting = false, microphoneStarting = false, microphoneRun = 0;
 let sensorsRun = 0;
-let tracks = [], handLandmarks = [], redUntil = 0, busy = false, pending;
+let tracks = [], handLandmarks = [], busy = false, pending;
 let overlayHasFrame = false;
+let trackingAlertTimeout;
 let lastHandFrame = -Infinity, lastHandVideo = -1;
-let lastFrame = 0, lastVideo = -1, impulses = [], lastAuto = -Infinity;
+let lastFrame = 0, lastVideo = -1, incidentEvents = [], lastAuto = -Infinity;
+let incidentActive = false, lastIncidentAt = -Infinity;
 let locationWatch, currentLocation, lastKnownLocation, lastMapUpdate = 0;
 const sensorReadings = {cam: undefined, gps: undefined, audio: undefined};
 let lastReverseGeocodeAt = 0, lastReverseGeocodeLocation, reverseGeocodeSucceeded = false;
@@ -29,12 +36,13 @@ let reverseGeocodeInFlight = false;
 let speechRecognition, speechEnabled = false, lastVoiceThreat = -Infinity, voiceThreats = [];
 let emergencyContacts = [];
 let editingContactId;
+let adminRefreshTimer;
 let sirenContext, sirenTimer, automaticAlarmTimeout, voiceConfirmationTimeout;
 let alarmActive = false, alarmMode;
 const AUTOMATIC_ALARM_CLEAR_DELAY = 1000;
 const INCIDENT_CONFIRMATION_WINDOW = 1500;
-const INCIDENT_CONFIRMATION_DURATION = 700;
-const INCIDENT_CONFIRMATION_COUNT = 6;
+const INCIDENT_REARM_DELAY = 300;
+const INCIDENT_CONFIRMATION_COUNT = 2;
 const VOICE_THREAT_CONFIRMATION_WINDOW = 8000;
 const VOICE_THREAT_CONFIRMATION_COUNT = 2;
 const GPS_WARNING_ACCURACY = 91;
@@ -69,6 +77,22 @@ function setConfirmation(id, state, message) {
   const indicator = byId(id);
   indicator.dataset.state = state;
   indicator.textContent = message;
+}
+
+function showTrackingAlert() {
+  const viewer = overlay.parentElement;
+  viewer.classList.add('tracking-alert');
+  clearTimeout(trackingAlertTimeout);
+  trackingAlertTimeout = setTimeout(() => {
+    viewer.classList.remove('tracking-alert');
+    trackingAlertTimeout = undefined;
+  }, 3500);
+}
+
+function clearTrackingAlert() {
+  clearTimeout(trackingAlertTimeout);
+  trackingAlertTimeout = undefined;
+  overlay.parentElement.classList.remove('tracking-alert');
 }
 
 function markSensorReading(name, timestamp = Date.now()) {
@@ -426,30 +450,66 @@ async function loadSession() {
     if (!response.ok) throw new Error(`El servidor respondió HTTP ${response.status}`);
     const session = await response.json();
     if (session.authenticated) {
+      currentRole = session.role;
+      currentEmail = session.account.email;
+      document.body.dataset.role = currentRole;
       byId('authView').hidden = true;
       byId('appView').hidden = false;
       byId('logout').hidden = false;
-      byId('alertRecipient').textContent = `Alertas al WhatsApp: ${formatWhatsApp(session.account.whatsapp)}`;
-      byId('alertRecipient').hidden = false;
-      whatsappRecipient = session.account.whatsapp;
-      byId('primaryContactInfo').textContent =
-        `Contacto principal (cuenta): ${formatWhatsApp(whatsappRecipient)}. Recibe avisos antes que los contactos secundarios.`;
-      const cloudMode = session.whatsapp_mode === 'cloud_api';
-      byId('whatsappMode').dataset.mode = cloudMode ? 'cloud' : 'manual';
-      byId('whatsappMode').textContent = cloudMode
-        ? 'WhatsApp Cloud API configurada · cada envío mostrará su resultado.'
-        : 'Modo manual · abre WhatsApp y confirma Enviar.';
-      emergencyContacts = session.contacts || [];
-      renderContacts();
-      updateMap();
-      refresh();
-      startSensors().catch(() => {
-        byId('tracking').textContent = 'No se pudieron iniciar todos los sensores. Revisa los permisos del navegador.';
-      });
+      const isAdmin = currentRole === 'admin';
+      for (const section of document.querySelectorAll('.admin-only')) {
+        section.hidden = !isAdmin;
+      }
+      byId('userView').hidden = isAdmin;
+      byId('roleBadge').textContent = isAdmin ? 'Administrador' : 'Usuario';
+      byId('roleBadge').hidden = false;
+      byId('dashboardTitle').textContent = isAdmin
+        ? 'Panel de administración'
+        : 'Mi seguridad';
+      byId('dashboardIntro').textContent = isAdmin
+        ? 'Seguimiento en esta cámara y alertas recibidas de usuarios.'
+        : 'Tu cámara y ubicación se muestran en este dispositivo. El administrador recibe las capturas y ubicación al pedir ayuda.';
+      byId('alertRecipient').hidden = !isAdmin;
+      byId('mic').hidden = !isAdmin;
+      byId('speech').hidden = !isAdmin;
+      byId('speechStatus').hidden = !isAdmin;
+      document.querySelector('.level').hidden = !isAdmin;
+      byId('camera').hidden = !isAdmin;
+      if (isAdmin) {
+        whatsappRecipient = session.account.whatsapp;
+        byId('alertRecipient').textContent =
+          `Alertas al WhatsApp: ${formatWhatsApp(whatsappRecipient)}`;
+        byId('primaryContactInfo').textContent =
+          `Contacto principal (cuenta): ${formatWhatsApp(whatsappRecipient)}. Recibe avisos antes que los contactos secundarios.`;
+        const cloudMode = session.whatsapp_mode === 'cloud_api';
+        byId('whatsappMode').dataset.mode = cloudMode ? 'cloud' : 'manual';
+        byId('whatsappMode').textContent = cloudMode
+          ? 'WhatsApp Cloud API configurada · cada envío mostrará su resultado.'
+          : 'Modo manual · abre WhatsApp y confirma Enviar.';
+        emergencyContacts = session.contacts || [];
+        renderContacts();
+        updateMap();
+        await Promise.all([startSensors(), loadUsers()]);
+        clearInterval(adminRefreshTimer);
+        adminRefreshTimer = setInterval(() => {
+          if (currentRole === 'admin' && !busy) refresh();
+        }, 15000);
+      } else {
+        clearInterval(adminRefreshTimer);
+        emergencyContacts = [];
+        await enableCamera();
+        updateMap();
+      }
     } else {
+      currentRole = undefined;
+      currentEmail = undefined;
+      delete document.body.dataset.role;
       showAuthMode(session.setup_required, session.setup_key_required);
     }
   } catch (error) {
+    currentRole = undefined;
+    currentEmail = undefined;
+    delete document.body.dataset.role;
     showAuthMode(false);
     byId('authStatus').textContent =
       `No se pudo consultar el servidor (${error.message || 'error de red'}). Comprueba que el servicio siga ejecutándose.`;
@@ -491,6 +551,9 @@ authForm.onsubmit = async event => {
 };
 
 byId('logout').onclick = async () => {
+  clearInterval(adminRefreshTimer);
+  currentRole = undefined;
+  delete document.body.dataset.role;
   sensorsRun++;
   disableCamera();
   disableMic();
@@ -503,16 +566,21 @@ byId('logout').onclick = async () => {
 
 function disableCamera() {
   cameraRun++;
+  clearTrackingAlert();
   video.removeEventListener('resize', syncOverlaySize);
   camera?.getTracks().forEach(track => track.stop());
   stopLocationWatch();
   camera = undefined;
   video.srcObject = null;
+  plainVideo.srcObject = null;
+  userVideo.srcObject = null;
   tracks = [];
   handLandmarks = [];
   overlayHasFrame = false;
   overlay.parentElement.classList.remove('tracking-overlay');
-  impulses = [];
+  incidentEvents = [];
+  incidentActive = false;
+  lastIncidentAt = -Infinity;
   lastHandFrame = -Infinity;
   lastHandVideo = -1;
   lastFrame = 0;
@@ -521,9 +589,12 @@ function disableCamera() {
   byId('placeholder').hidden = false;
   byId('camState').textContent = 'Apagada';
   byId('camState').classList.remove('is-live');
+  byId('userCamState').textContent = 'Apagada';
+  byId('plainCameraPlaceholder').hidden = false;
+  byId('userCameraPlaceholder').hidden = false;
   setSensorIndicator('cam', 'off', 'Apagada');
   byId('camera').textContent = 'Activar cámara';
-  byId('tracking').textContent = 'La detección de manos se activa al encender la cámara.';
+  byId('tracking').textContent = 'Aleja la cámara hasta encuadrar a la persona de pies a cabeza.';
 }
 
 function syncOverlaySize() {
@@ -573,17 +644,30 @@ async function enableCamera() {
     });
     video.srcObject = camera;
     await video.play();
+    plainVideo.srcObject = camera;
+    await plainVideo.play();
+    userVideo.srcObject = camera;
+    await userVideo.play();
     if (run !== cameraRun) return;
     syncOverlaySize();
     video.addEventListener('resize', syncOverlaySize);
     byId('placeholder').hidden = true;
     byId('camState').textContent = 'En vivo';
     byId('camState').classList.add('is-live');
+    byId('userCamState').textContent = 'En vivo';
+    byId('plainCameraPlaceholder').hidden = true;
+    byId('userCameraPlaceholder').hidden = true;
     setSensorIndicator('cam', 'active', 'En vivo');
-    button.textContent = 'Apagar cámara';
-    byId('tracking').textContent = 'Cargando detección de personas y manos…';
+    button.textContent = currentRole === 'admin' ? 'Apagar cámara' : 'Cámara activa';
+    button.disabled = currentRole !== 'admin';
     startLocationWatch();
-    loadDetection(run);
+    if (currentRole === 'admin') {
+      byId('tracking').textContent = 'Cargando seguimiento de cuerpo completo y manos…';
+      loadDetection(run);
+    } else {
+      byId('userLocationStatus').textContent =
+        'Cámara en vivo en este dispositivo. Permite la ubicación para compartirla al pedir ayuda.';
+    }
   } catch (error) {
     if (run !== cameraRun) return;
     disableCamera();
@@ -600,10 +684,11 @@ async function enableCamera() {
           ? 'La cámara está ocupada por otra aplicación. Ciérrala y vuelve a intentarlo.'
           : 'No se pudo abrir la cámara. Usa localhost, Chrome/Edge y revisa el permiso.';
     byId('tracking').textContent = message;
+    byId('userLocationStatus').textContent = message;
     return;
   } finally {
     cameraStarting = false;
-    button.disabled = false;
+    button.disabled = currentRole !== 'admin' && Boolean(camera);
   }
 }
 
@@ -617,7 +702,7 @@ async function loadDetection(run) {
     if (run === cameraRun) {
       byId('tracking').textContent = debugHands
         ? 'Diagnóstico activo: los puntos magenta muestran lo que detecta el modelo.'
-        : 'Detección de manos y personas activa.';
+        : 'Aleja la cámara para encuadrar a la persona de pies a cabeza. Seguimiento corporal azul activo (hasta 3 personas y 6 manos).';
     }
   } catch {
     detectorPromise = undefined;
@@ -849,7 +934,8 @@ function animate(now) {
   requestAnimationFrame(animate);
   if (!camera || video.readyState < 2) return;
   try {
-    if (detector && now - lastHandFrame >= 45 && video.currentTime !== lastHandVideo) {
+    if (currentRole === 'admin' && detector &&
+        now - lastHandFrame >= 45 && video.currentTime !== lastHandVideo) {
       syncOverlaySize();
       processedPaint.drawImage(video, 0, 0, processedFrame.width, processedFrame.height);
       handLandmarks = detector.hands.detectForVideo(processedFrame, now).landmarks;
@@ -858,32 +944,51 @@ function animate(now) {
       overlayHasFrame = true;
       overlay.parentElement.classList.add('tracking-overlay');
     }
-    if (detector && now - lastFrame >= 85 && video.currentTime !== lastVideo) {
+    if (currentRole === 'admin' && detector &&
+        now - lastFrame >= 60 && video.currentTime !== lastVideo) {
       const poseResult = detector.pose.detectForVideo(video, now);
+      const poseLandmarks = poseResult.landmarks || [];
       markSensorReading('cam');
-      tracks = posesToTracks(poseResult.landmarks, tracks, (now - lastFrame) / 1000);
+      tracks = posesToTracks(poseLandmarks, tracks, (now - lastFrame) / 1000);
       lastFrame = now;
       lastVideo = video.currentTime;
-      impulses = impulses.filter(time => now - time < INCIDENT_CONFIRMATION_WINDOW);
-      if (possibleIncident(tracks)) {
-        impulses.push(now);
+      const trackingStatus = byId('tracking');
+      const trackingMessage = tracks.length
+        ? 'Cuerpo detectado: esqueleto azul activo. Aleja la cámara si faltan partes.'
+        : 'No se detecta el cuerpo. Aleja la cámara y encuadra a la persona de pies a cabeza.';
+      if (trackingStatus.textContent !== trackingMessage) {
+        trackingStatus.textContent = trackingMessage;
+      }
+      const confirmation = updateIncidentEvents(
+        {events: incidentEvents, active: incidentActive, lastEvent: lastIncidentAt},
+        possibleIncident(tracks),
+        now,
+        INCIDENT_CONFIRMATION_WINDOW,
+        INCIDENT_REARM_DELAY,
+      );
+      incidentEvents = confirmation.events;
+      incidentActive = confirmation.active;
+      lastIncidentAt = confirmation.lastEvent;
+      if (incidentEvents.length >= INCIDENT_CONFIRMATION_COUNT) {
+        incidentEvents = [];
+        showTrackingAlert();
+        setConfirmation(
+          'motionConfirmation',
+          'confirmed',
+          'Movimiento: 2 movimientos rápidos hacia otra persona.',
+        );
+        signalAutomaticThreat('Alarma activada automáticamente por posible agresión.');
+        if (!busy && !pending && now - lastAuto > 20000) {
+          lastAuto = now;
+          createAlert('posible', 'Dos movimientos rápidos hacia otra persona detectados por cámara.');
+        }
+      } else if (incidentEvents.length) {
         setConfirmation(
           'motionConfirmation',
           'confirming',
-          `Movimiento: ${Math.min(impulses.length, INCIDENT_CONFIRMATION_COUNT)}/${INCIDENT_CONFIRMATION_COUNT} · confirmando.`,
+          'Movimiento: 1/2 · esperando otro movimiento rápido.',
         );
-        if (impulses.length >= INCIDENT_CONFIRMATION_COUNT &&
-            now - impulses[0] >= INCIDENT_CONFIRMATION_DURATION) {
-          impulses = [];
-          setConfirmation('motionConfirmation', 'confirmed', 'Movimiento: señal confirmada.');
-          signalAutomaticThreat('Alarma activada automáticamente por posible agresión.');
-          if (!busy && !pending && now - lastAuto > 20000) {
-            lastAuto = now;
-            createAlert('posible', 'Movimiento rápido sostenido detectado por cámara.');
-          }
-        }
       } else {
-        impulses = [];
         setConfirmation('motionConfirmation', 'off', 'Movimiento: sin amenaza confirmada.');
       }
     }
@@ -891,18 +996,21 @@ function animate(now) {
     detector = detectorPromise = undefined;
     tracks = [];
     handLandmarks = [];
+    incidentEvents = [];
+    incidentActive = false;
+    clearTrackingAlert();
     overlayHasFrame = false;
     overlay.parentElement.classList.remove('tracking-overlay');
     byId('tracking').textContent = 'Se interrumpió el seguimiento. Reinicia la cámara.';
   }
-  if (now >= redUntil) redUntil = 0;
   if (overlayHasFrame) {
     paint.clearRect(0, 0, overlay.width, overlay.height);
     paint.drawImage(processedFrame, 0, 0, overlay.width, overlay.height);
-    drawHands(paint, handLandmarks, now < redUntil, debugHands, false);
   } else {
-    drawHands(paint, handLandmarks, now < redUntil, debugHands);
+    paint.clearRect(0, 0, overlay.width, overlay.height);
   }
+  drawPose(paint, tracks);
+  drawHands(paint, handLandmarks, debugHands, false);
 }
 requestAnimationFrame(animate);
 
@@ -934,6 +1042,8 @@ function position() {
           timestamp: Date.now(),
         };
         lastKnownLocation = currentLocation;
+        byId('userLocationStatus').textContent =
+          `Ubicación actualizada hace unos segundos · ±${Math.round(coords.accuracy)} m.`;
         updateMap();
         updateLocationIndicator(currentLocation);
         updateAddressFromLocation(currentLocation);
@@ -1001,6 +1111,7 @@ function useLastKnownLocation(reason) {
     : '';
   if (!byId('address').value) {
     byId('address').value = `${location.lat.toFixed(5)}, ${location.lon.toFixed(5)}`;
+    byId('userAddress').value = byId('address').value;
     byId('addressStatus').textContent = 'Mostrando las coordenadas de la última ubicación válida.';
   }
   byId('locationStatus').textContent =
@@ -1046,6 +1157,7 @@ async function updateAddressFromLocation(location) {
   reverseGeocodeSucceeded = false;
   const address = byId('address');
   address.value = `${location.lat.toFixed(5)}, ${location.lon.toFixed(5)}`;
+  byId('userAddress').value = address.value;
   byId('addressStatus').textContent = 'Buscando el nombre del lugar o la dirección…';
   try {
     const response = await fetch('/api/geocode', {
@@ -1058,6 +1170,7 @@ async function updateAddressFromLocation(location) {
     if (!response.ok) throw new Error(result.error || 'No se pudo consultar la dirección');
     if (currentLocation?.lat !== location.lat || currentLocation?.lon !== location.lon) return;
     address.value = result.address;
+    byId('userAddress').value = result.address;
     reverseGeocodeSucceeded = true;
     byId('addressStatus').textContent =
       'Dirección aproximada obtenida de OpenStreetMap.';
@@ -1065,6 +1178,8 @@ async function updateAddressFromLocation(location) {
     if (currentLocation?.lat !== location.lat || currentLocation?.lon !== location.lon) return;
     byId('addressStatus').textContent =
       `${error.message || 'No se pudo obtener la dirección'}. Se muestran las coordenadas.`;
+    byId('userLocationStatus').textContent =
+      'No se pudo obtener la dirección; se muestran las coordenadas actuales.';
     const network = byId('networkStatus');
     network.dataset.state = 'warning';
     network.textContent = 'No se pudo consultar OpenStreetMap; se conserva el enlace y las coordenadas para compartir.';
@@ -1091,6 +1206,9 @@ function updateMap() {
     map.hidden = true;
     openMap.hidden = true;
     placeholder.hidden = false;
+    byId('userMap').hidden = true;
+    byId('userOpenMap').hidden = true;
+    byId('userMapPlaceholder').hidden = false;
     return;
   }
   const query = `${currentLocation.lat},${currentLocation.lon}`;
@@ -1101,6 +1219,12 @@ function updateMap() {
   openMap.href = `https://www.google.com/maps?q=${query}`;
   openMap.textContent = 'Abrir mi ubicación actual en Google Maps';
   openMap.hidden = false;
+  const userMap = byId('userMap');
+  userMap.src = `https://maps.google.com/maps?q=${encodeURIComponent(query)}&ll=${query}&z=17&output=embed`;
+  userMap.hidden = false;
+  byId('userMapPlaceholder').hidden = true;
+  byId('userOpenMap').href = `https://www.google.com/maps?q=${query}`;
+  byId('userOpenMap').hidden = false;
 }
 
 function updateNetworkStatus() {
@@ -1130,7 +1254,9 @@ function stopLocationWatch() {
   lastReverseGeocodeAt = 0;
   reverseGeocodeSucceeded = false;
   byId('address').value = '';
+  byId('userAddress').value = '';
   byId('addressStatus').textContent = 'La dirección aparecerá al obtener la ubicación.';
+  byId('userLocationStatus').textContent = 'Ubicación en vivo apagada.';
   byId('location').textContent = 'Activar ubicación en vivo';
   byId('locationStatus').textContent = 'Ubicación en vivo apagada.';
   setSensorIndicator('gps', 'off', 'Inactivo');
@@ -1177,9 +1303,14 @@ function startLocationWatch() {
     useLastKnownLocation(locationErrorMessage(error));
     if (!lastKnownLocation || Date.now() - lastKnownLocation.timestamp > LAST_LOCATION_MAX_AGE) {
       byId('address').value = '';
+      byId('userAddress').value = '';
       byId('addressStatus').textContent = 'No hay una dirección porque no se recibió ubicación.';
+      byId('userLocationStatus').textContent = 'No hay una ubicación reciente disponible.';
     } else {
       byId('addressStatus').textContent = 'Mostrando la dirección de la última coordenada válida.';
+      byId('userAddress').value = byId('address').value;
+      byId('userLocationStatus').textContent =
+        'Sin señal actual; mostrando la última ubicación válida recibida.';
     }
     updateMap();
   }, {enableHighAccuracy: true, maximumAge: 5000, timeout: 60000});
@@ -1230,18 +1361,26 @@ byId('shareLocation').onclick = async () => {
 };
 
 function snapshot() {
-  if (!camera || video.readyState < 2) return;
+  const source = currentRole === 'user' ? userVideo : video;
+  if (!camera || source.readyState < 2) return;
+  const capture = document.createElement('canvas');
+  capture.width = Math.min(960, source.videoWidth);
+  capture.height = Math.round(capture.width * source.videoHeight / source.videoWidth);
+  const ctx = capture.getContext('2d');
+  if (currentRole === 'user') {
+    ctx.translate(capture.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(source, 0, 0, capture.width, capture.height);
+    return capture.toDataURL('image/jpeg', 0.78).split(',')[1];
+  }
   if (overlayHasFrame) {
     paint.clearRect(0, 0, overlay.width, overlay.height);
     paint.drawImage(processedFrame, 0, 0, overlay.width, overlay.height);
-    drawHands(paint, handLandmarks, performance.now() < redUntil, debugHands, false);
   } else {
-    drawHands(paint, handLandmarks, performance.now() < redUntil, debugHands);
+    paint.clearRect(0, 0, overlay.width, overlay.height);
   }
-  const capture = document.createElement('canvas');
-  capture.width = Math.min(960, overlay.width);
-  capture.height = Math.round(capture.width * overlay.height / overlay.width);
-  const ctx = capture.getContext('2d');
+  drawPose(paint, tracks);
+  drawHands(paint, handLandmarks, debugHands, false);
   ctx.translate(capture.width, 0);
   ctx.scale(-1, 1);
   if (overlayHasFrame) {
@@ -1274,7 +1413,9 @@ async function save() {
   }[pending.kind] || 'Alerta guardada';
   const summary = alertLabel +
     ' · ' + count + (count === 1 ? ' foto · ' : ' fotos · ') + delivery;
-  if (needsManualWhatsApp(delivery)) {
+  if (currentRole === 'user') {
+    byId('userStatus').textContent = `${summary}. El administrador puede revisar las capturas en su panel.`;
+  } else if (needsManualWhatsApp(delivery)) {
     const alertText = pending.details
       ? `${titles[pending.kind]}: ${pending.details}`
       : titles[pending.kind];
@@ -1289,23 +1430,22 @@ async function save() {
   }
   if (pending.kind === 'panico') byId('panicStatus').textContent = delivery;
   pending = undefined;
-  refresh();
+  if (currentRole === 'admin') refresh();
 }
 
 async function createAlert(kind, details = '') {
   if (busy || pending) return;
   busy = true;
   updateButtons();
-  status.textContent = 'Preparando alerta…';
+  const alertStatus = currentRole === 'user' ? byId('userStatus') : status;
+  alertStatus.textContent = 'Preparando alerta y ubicación…';
   const id = crypto.randomUUID();
   const location = position();
   const photos = [];
-  if (kind === 'posible') {
-    redUntil = performance.now() + 3500;
-  }
   try {
     const captureRun = cameraRun;
-    if (camera && video.readyState >= 2) {
+    const activeVideo = currentRole === 'user' ? userVideo : video;
+    if (camera && activeVideo.readyState >= 2) {
       for (let i = 0; i < 3 && captureRun === cameraRun; i++) {
         if (i) await new Promise(resolve => setTimeout(resolve, 320));
         if (captureRun !== cameraRun) break;
@@ -1318,8 +1458,10 @@ async function createAlert(kind, details = '') {
     pending = {id, kind, address, details, photos, ...locationResult};
     await save();
   } catch {
-    status.textContent = pending ? 'Guardado sin confirmar. Puedes reintentar.' : 'No se pudo preparar la alerta.';
-    if (pending) {
+    alertStatus.textContent = pending
+      ? 'Guardado sin confirmar. El administrador puede revisar el historial.'
+      : 'No se pudo preparar la alerta.';
+    if (pending && currentRole === 'admin') {
       showWhatsAppFallback(
         status,
         [{name: 'tu cuenta', whatsapp: whatsappRecipient}, ...emergencyContacts],
@@ -1382,6 +1524,9 @@ async function refresh() {
           'meta',
         ),
         element('p', row.address || 'Dirección sin indicar'));
+      if (row.owner_email && row.owner_email !== currentEmail) {
+        item.append(element('p', `Usuario: ${row.owner_email}`, 'meta'));
+      }
       if (row.details) {
         item.append(element(
           'p',
@@ -1420,6 +1565,53 @@ async function refresh() {
   }
 }
 
+async function loadUsers() {
+  const list = byId('userList');
+  try {
+    const response = await fetch('/api/users', {cache: 'no-store'});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'No se pudo cargar la lista');
+    if (!result.length) {
+      list.replaceChildren(element('p', 'Todavía no hay cuentas de usuario.'));
+      return;
+    }
+    list.replaceChildren(...result.map(user => {
+      const row = element('p', `${user.name} · ${user.email}`, 'meta');
+      return row;
+    }));
+  } catch (error) {
+    list.replaceChildren(element('p', error.message || 'No se pudieron cargar los usuarios.'));
+  }
+}
+
+byId('userForm').onsubmit = async event => {
+  event.preventDefault();
+  const button = byId('userForm').querySelector('button[type="submit"]');
+  button.disabled = true;
+  byId('adminUserStatus').textContent = 'Creando cuenta…';
+  try {
+    const response = await fetch('/api/users', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        name: byId('newUserName').value.trim(),
+        email: byId('newUserEmail').value.trim(),
+        password: byId('newUserPassword').value,
+      }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'No se pudo crear el usuario');
+    byId('userForm').reset();
+    byId('adminUserStatus').textContent =
+      `Cuenta creada para ${result.email}. Comparte la contraseña inicial de forma segura.`;
+    await loadUsers();
+  } catch (error) {
+    byId('adminUserStatus').textContent = error.message || 'No se pudo crear el usuario.';
+  } finally {
+    button.disabled = false;
+  }
+};
+
 async function deleteAlert(alertId) {
   const allAlerts = !alertId;
   const confirmed = confirm(allAlerts
@@ -1435,7 +1627,7 @@ async function deleteAlert(alertId) {
     status.textContent = allAlerts
       ? `Alertas eliminadas: ${result.deleted_alerts} · Fotos eliminadas: ${result.deleted_photos}`
       : 'Alerta y fotos eliminadas.';
-    await refresh();
+    if (currentRole === 'admin') await refresh();
   } catch (error) {
     status.textContent = error.message || 'No se pudo eliminar el historial.';
   }
@@ -1490,6 +1682,11 @@ function activateAlarm(message, automatic = false) {
     alarmMode = automatic ? 'automatic' : 'manual';
     byId('panic').hidden = true;
     byId('stopAlarm').hidden = false;
+    if (currentRole === 'user') {
+      byId('userPanic').hidden = true;
+      byId('userStopAlarm').hidden = false;
+      byId('userStatus').textContent = message;
+    }
     byId('panicStatus').textContent = message;
     setAlarmIndicator(
       'active',
@@ -1522,6 +1719,9 @@ function deactivateAlarm(message = 'Alarma desactivada.') {
   byId('panic').hidden = false;
   byId('panic').textContent = 'ACTIVAR PÁNICO MANUAL';
   byId('stopAlarm').hidden = true;
+  byId('userPanic').hidden = false;
+  byId('userStopAlarm').hidden = true;
+  if (currentRole === 'user') byId('userStatus').textContent = message;
   byId('panicStatus').textContent = message;
   setAlarmIndicator('off', 'EN ESPERA');
 }
@@ -1542,5 +1742,18 @@ byId('panic').onclick = async () => {
   activateAlarm('Alarma activada. Guardando y enviando avisos…');
   await createAlert('panico', 'Alarma de pánico activada por el usuario');
 };
+byId('userPanic').onclick = async () => {
+  const button = byId('userPanic');
+  button.disabled = true;
+  activateAlarm('Alerta de pánico activada. Enviando ubicación y capturas al administrador…');
+  byId('userStatus').textContent =
+    'Pánico activado. Preparando capturas y ubicación para el administrador…';
+  try {
+    await createAlert('panico', 'Pánico manual solicitado desde una cuenta de usuario');
+  } finally {
+    button.disabled = false;
+  }
+};
+byId('userStopAlarm').onclick = () => deactivateAlarm('Alarma local desactivada.');
 byId('stopAlarm').onclick = deactivateAlarm;
 loadSession();
