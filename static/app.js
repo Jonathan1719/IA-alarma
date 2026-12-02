@@ -1,7 +1,7 @@
 import {
   loadTracker, posesToTracks, possibleIncident, containsThreatPhrase,
   drawPose, drawHands, updateIncidentEvents,
-} from './tracker.js?v=full-body-skeleton-14';
+} from './tracker.js?v=full-body-skeleton-17';
 
 const byId = id => document.getElementById(id);
 const video = byId('video');
@@ -953,9 +953,13 @@ function animate(now) {
       lastFrame = now;
       lastVideo = video.currentTime;
       const trackingStatus = byId('tracking');
-      const trackingMessage = tracks.length
-        ? 'Cuerpo detectado: esqueleto azul activo. Aleja la cámara si faltan partes.'
-        : 'No se detecta el cuerpo. Aleja la cámara y encuadra a la persona de pies a cabeza.';
+      const fullBodyDetected = tracks.some(track =>
+        [0, 11, 12, 23, 24, 25, 26, 27, 28].every(index => track.landmarks[index]));
+      const trackingMessage = !tracks.length
+        ? 'No se detecta el cuerpo. Aleja la cámara y encuadra a la persona de pies a cabeza.'
+        : fullBodyDetected
+          ? 'Cuerpo completo detectado: esqueleto azul activo.'
+          : 'Pose parcial detectada. Aleja la cámara y encuadra cabeza, torso y piernas.';
       if (trackingStatus.textContent !== trackingMessage) {
         trackingStatus.textContent = trackingMessage;
       }

@@ -6,7 +6,7 @@ const source = await readFile(new URL('./tracker.js', import.meta.url), 'utf8');
 const tracker = await import(
   `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
 );
-const {posesToTracks, drawPose, updateIncidentEvents} = tracker;
+const {posesToTracks, possibleIncident, drawPose, updateIncidentEvents} = tracker;
 
 const WINDOW_MS = 1500;
 const REARM_MS = 300;
@@ -38,8 +38,8 @@ test('keeps visible full-body landmarks and draws the whole skeleton in blue', (
     y: 0.1 + Math.floor(index / 8) * 0.15,
   }));
   pose[0] = {x: 0.5, y: 0.15};
-  pose[7] = {x: 0.46, y: 0.18};
-  pose[8] = {x: 0.54, y: 0.18};
+  pose[7] = {x: 0.46, y: 0.14, visibility: 1};
+  pose[8] = {x: 0.54, y: 0.14, visibility: 1};
   pose[11] = {x: 0.4, y: 0.25};
   pose[12] = {x: 0.6, y: 0.25};
   const [track] = posesToTracks([pose], [], 0.1);
@@ -81,6 +81,20 @@ test('omits pose landmarks predicted outside the camera frame', () => {
   const [track] = posesToTracks([pose], [], 0.1);
 
   assert.equal(track.landmarks[27], null);
+});
+
+test('draws partial body poses without using them for aggression detection', () => {
+  const pose = Array(33).fill(null);
+  pose[0] = {x: 0.5, y: 0.15};
+  pose[11] = {x: 0.4, y: 0.25};
+  pose[13] = {x: 0.35, y: 0.4};
+  const [track] = posesToTracks([pose], [], 0.1);
+  track.wrists = [{x: 0.2, y: 0.6}, null];
+  track.speed = [10, 0];
+
+  assert.equal(track.motionEligible, false);
+  assert.equal(track.landmarks[11], pose[11]);
+  assert.equal(possibleIncident([track]), false);
 });
 
 test('counts distinct movements within the confirmation window', () => {
