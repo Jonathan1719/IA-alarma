@@ -30,6 +30,10 @@
 <input id="authWhatsapp" type="tel" inputmode="tel" autocomplete="tel" placeholder="+593 983 625 739" pattern="[+0-9 ()-]{9,20}" maxlength="20">
 <small>Preferido: +593 9XX XXX XXX. También se acepta 09XXXXXXXX.</small>
 </div>
+<div id="registrationKeyField" hidden>
+<label for="authRegistrationKey">Código de configuración inicial</label>
+<input id="authRegistrationKey" type="password" autocomplete="off" maxlength="128">
+</div>
 <button id="authSubmit" type="submit">Iniciar sesión</button>
 <p id="authStatus" role="alert" aria-live="polite"></p>
 <button id="authRetry" type="button" hidden>Reintentar conexión</button>

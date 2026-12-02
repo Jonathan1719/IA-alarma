@@ -23,8 +23,14 @@ from urllib.parse import urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("ALARMA_DB", ROOT / "datos" / "alertas.sqlite3"))
-PORT = int(os.environ.get("ALARMA_PORT", 8000))
-ALLOWED_ORIGIN = os.environ.get("ALARMA_ALLOWED_ORIGIN", "").rstrip("/")
+PORT = int(os.environ.get("PORT", os.environ.get("ALARMA_PORT", 8000)))
+HOST = os.environ.get(
+    "ALARMA_HOST", "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
+)
+ALLOWED_ORIGIN = os.environ.get(
+    "ALARMA_ALLOWED_ORIGIN", os.environ.get("RENDER_EXTERNAL_URL", "")
+).rstrip("/")
+REGISTRATION_KEY = os.environ.get("ALARMA_REGISTRATION_KEY", "")
 LIMIT = 6_000_000
 PASSWORD_ITERATIONS = 600_000
 SESSION_TTL = 8 * 60 * 60
@@ -368,6 +374,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {
                 "authenticated": authenticated,
                 "setup_required": not has_account(),
+                "setup_key_required": bool(ALLOWED_ORIGIN),
                 "account": account,
                 "contacts": contacts,
                 "whatsapp_mode": "cloud_api" if whatsapp_cloud_configured() else "manual",
@@ -521,8 +528,19 @@ class Handler(BaseHTTPRequestHandler):
             if has_account():
                 self.reply(409, {"error": "La cuenta ya está creada; inicia sesión"})
                 return
+            if ALLOWED_ORIGIN and not REGISTRATION_KEY:
+                self.reply(503, {
+                    "error": "El registro público no está configurado. Contacta al administrador."
+                })
+                return
             try:
                 payload = self.read_payload()
+                if ALLOWED_ORIGIN:
+                    registration_key = payload.get("registration_key")
+                    if (not isinstance(registration_key, str)
+                            or not hmac.compare_digest(registration_key, REGISTRATION_KEY)):
+                        self.reply(403, {"error": "Código de configuración inicial incorrecto"})
+                        return
                 email = payload["email"].strip().lower()
                 password = payload["password"]
                 whatsapp, _ = normalize_whatsapp(payload["whatsapp"])
@@ -714,8 +732,8 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     initialize()
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"Alerta IA ejecutandose en http://localhost:{PORT}")
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"Alerta IA ejecutandose en http://{HOST}:{PORT}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

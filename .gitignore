@@ -1,2 +1,5 @@
 datos/
 __pycache__/
+.venv/
+.env
+*.sqlite3

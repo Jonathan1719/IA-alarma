@@ -13,6 +13,7 @@ const status = byId('status');
 const titles = {posible: 'Posible agresión', amenaza: 'Amenaza verbal', panico: 'Alarma de pánico'};
 const authForm = byId('authForm');
 let setupRequired = false;
+let registrationKeyRequired = false;
 let whatsappRecipient;
 let camera, microphone, audioContext, detector, detectorPromise, cameraRun = 0;
 let cameraStarting = false, microphoneStarting = false, microphoneRun = 0;
@@ -392,18 +393,23 @@ async function deleteEmergencyContact(contact) {
     byId('contactStatus').textContent = error.message || 'No se pudo eliminar el contacto.';
   }
 }
-function showAuthMode(setup) {
+function showAuthMode(setup, requireRegistrationKey = false) {
   setupRequired = setup;
+  registrationKeyRequired = setup && requireRegistrationKey;
   byId('authView').hidden = false;
   byId('appView').hidden = true;
   byId('logout').hidden = true;
   byId('alertRecipient').hidden = true;
   byId('authTitle').textContent = setup ? 'Crear cuenta' : 'Iniciar sesión';
   byId('authHelp').textContent = setup
-    ? 'Registra tu correo, una contraseña y el WhatsApp que recibirá las alertas. Usa preferentemente el formato internacional +593 9XX XXX XXX.'
+    ? registrationKeyRequired
+      ? 'Ingresa el código de configuración inicial junto con tus datos para crear la primera cuenta.'
+      : 'Registra tu correo, una contraseña y el WhatsApp que recibirá las alertas. Usa preferentemente el formato internacional +593 9XX XXX XXX.'
     : 'Accede para activar el monitoreo y las alertas.';
   byId('whatsappField').hidden = !setup;
   byId('authWhatsapp').required = setup;
+  byId('registrationKeyField').hidden = !registrationKeyRequired;
+  byId('authRegistrationKey').required = registrationKeyRequired;
   byId('authPassword').autocomplete = setup ? 'new-password' : 'current-password';
   byId('authSubmit').textContent = setup ? 'Crear cuenta' : 'Iniciar sesión';
 }
@@ -441,12 +447,12 @@ async function loadSession() {
         byId('tracking').textContent = 'No se pudieron iniciar todos los sensores. Revisa los permisos del navegador.';
       });
     } else {
-      showAuthMode(session.setup_required);
+      showAuthMode(session.setup_required, session.setup_key_required);
     }
   } catch (error) {
     showAuthMode(false);
     byId('authStatus').textContent =
-      `No se pudo consultar el servidor local (${error.message || 'error de red'}). Comprueba que py app.py siga ejecutándose.`;
+      `No se pudo consultar el servidor (${error.message || 'error de red'}). Comprueba que el servicio siga ejecutándose.`;
     retry.hidden = false;
   }
 }
@@ -461,7 +467,12 @@ authForm.onsubmit = async event => {
     password: byId('authPassword').value,
   };
   byId('authRetry').onclick = loadSession;
-  if (setupRequired) payload.whatsapp = byId('authWhatsapp').value;
+  if (setupRequired) {
+    payload.whatsapp = byId('authWhatsapp').value;
+    if (registrationKeyRequired) {
+      payload.registration_key = byId('authRegistrationKey').value;
+    }
+  }
   try {
     const response = await fetch(setupRequired ? '/api/register' : '/api/login', {
       method: 'POST',

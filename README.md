@@ -26,6 +26,21 @@ python app.py
 
 Reemplaza el ejemplo por el origen HTTPS exacto que muestra VS Code, sin una ruta final. Abre esa misma dirección en el teléfono y autentícate con la cuenta autorizada para el túnel. No cambies la visibilidad a **Public**: la aplicación procesa cámara, ubicación y evidencias.
 
+## Publicar en Render
+
+En Render crea un **Web Service** desde el repositorio y selecciona el entorno **Python 3**. Si `app.py` está en la raíz del repositorio, deja vacío **Root Directory**. Usa estos comandos:
+
+```text
+Build Command: pip install -r requirements.txt
+Start Command: python app.py
+```
+
+Render proporciona el puerto, la dirección HTTPS y los certificados. La app usa el puerto `PORT`, escucha en `0.0.0.0` cuando ese puerto está configurado y toma el origen público de `RENDER_EXTERNAL_URL`. No publiques claves SMTP o de WhatsApp en GitHub: configúralas en **Environment Variables** de Render.
+
+Antes de permitir el registro de la primera cuenta, configura en Render `ALARMA_REGISTRATION_KEY` con un valor aleatorio secreto. Puedes generarlo localmente con `python -c "import secrets; print(secrets.token_urlsafe(32))"` y copiarlo directamente al panel de Render. La página solicitará ese código al crear la primera cuenta. No lo compartas junto con el enlace público. Después de crear la cuenta, el registro queda cerrado.
+
+La base de datos se guarda en `datos/alertas.sqlite3` por defecto. El sistema de archivos de los servicios gratuitos de Render no es persistente: los reinicios o despliegues pueden borrar la cuenta, alertas y fotos. Para conservarlos, añade un disco persistente al servicio y configura `ALARMA_DB` con una ruta dentro del punto de montaje del disco, por ejemplo `/var/data/alertas.sqlite3`. No uses datos reales sensibles en una demostración pública.
+
 ## Probar las funciones
 
 - Al iniciar sesión, la cámara, el micrófono, el medidor de audio y la detección de amenazas por voz se activan automáticamente después de conceder los permisos del navegador. Los botones permiten apagarlos manualmente. El medidor procesa el audio en el navegador y no lo graba.
