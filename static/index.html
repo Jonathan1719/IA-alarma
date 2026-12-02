@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alerta IA | Monitor local</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+<div class="brand"><span class="mark" aria-hidden="true">＋</span> Alerta IA</div>
+<div class="session-controls">
+<span class="local">Monitor local</span>
+<span class="contact" id="alertRecipient" hidden></span>
+<button id="logout" type="button" hidden>Cerrar sesión</button>
+</div>
+</header>
+<main id="authView" hidden>
+<section class="card auth-card">
+<h1 id="authTitle">Iniciar sesión</h1>
+<p id="authHelp">Accede para activar el monitoreo y las alertas.</p>
+<form id="authForm">
+<label for="authEmail">Correo electrónico</label>
+<input id="authEmail" type="email" autocomplete="username" maxlength="254" required>
+<label for="authPassword">Contraseña</label>
+<input id="authPassword" type="password" autocomplete="current-password" minlength="8" maxlength="128" required>
+<div id="whatsappField" hidden>
+<label for="authWhatsapp">WhatsApp en formato internacional</label>
+<input id="authWhatsapp" type="tel" inputmode="tel" autocomplete="tel" placeholder="+593 983 625 739" pattern="[+0-9 ()-]{9,20}" maxlength="20">
+<small>Preferido: +593 9XX XXX XXX. También se acepta 09XXXXXXXX.</small>
+</div>
+<button id="authSubmit" type="submit">Iniciar sesión</button>
+<p id="authStatus" role="alert" aria-live="polite"></p>
+<button id="authRetry" type="button" hidden>Reintentar conexión</button>
+</form>
+</section>
+</main>
+<main id="appView" hidden>
+<section class="heading"><h1>Monitoreo de seguridad</h1><p>La cámara, el micrófono y la detección de voz se inician automáticamente al iniciar sesión.</p></section>
+<div class="layout">
+<section class="card camera">
+<div class="section-head"><div><span class="eyebrow">LIVE FEED / 01</span><h2>Cámara en vivo</h2></div><span id="camState">Apagada</span></div>
+<div class="viewer"><video id="video" muted playsinline></video><canvas id="overlay"></canvas><p id="placeholder">Cámara apagada</p></div>
+<div class="controls">
+<button id="camera">Activar cámara</button><button id="mic">Activar micrófono</button>
+<label class="level" for="level">Nivel de audio <meter id="level" min="0" max="1" value="0"></meter></label>
+</div>
+<p class="hint" id="tracking" role="status">La cámara se activa automáticamente al iniciar sesión y requiere permiso del navegador.</p>
+<button id="speech" type="button">Activar detección de amenazas por voz</button>
+<p class="hint" id="speechStatus" role="status">Se inicia automáticamente. Chrome puede procesar audio mediante su servicio; solo se guarda el texto coincidente, no grabaciones. Requiere dos detecciones de frases de amenaza en 8 segundos para confirmar.</p>
+</section>
+<section class="card actions">
+<div class="hud-title"><span class="eyebrow">SISTEMA LOCAL // ALERTA IA</span><h2>Panel de monitoreo</h2></div>
+<div class="hud-dials" aria-label="Estado de sensores">
+<div class="hud-readout" id="camIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-core"></span></div><strong>CAM</strong><small id="camIndicatorText">Apagada</small><small class="freshness" id="camFreshness">Sin lecturas</small></div>
+<div class="hud-readout" id="gpsIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-cross"></span></div><strong>GPS</strong><small id="gpsIndicatorText">Inactivo</small><small class="freshness" id="gpsFreshness">Sin lecturas</small></div>
+<div class="hud-readout" id="audioIndicator" data-state="off" role="status"><div class="hud-dial"><span class="dial-wave"></span></div><strong>AUDIO</strong><small id="audioIndicatorText">Inactivo</small><small class="freshness" id="audioFreshness">Sin lecturas</small></div>
+</div>
+<div class="alarm-panel">
+<h3>ALERTA / ALARMA</h3>
+<p id="alarmState" class="alarm-readout" data-state="off" role="status" aria-live="polite">EN ESPERA</p>
+<p id="voiceConfirmation" class="confirm-readout">Voz: esperando detección.</p>
+<p id="motionConfirmation" class="confirm-readout">Movimiento: esperando detección.</p>
+<p class="hint detection-help">Voz: requiere 2 frases configuradas en 8 s. Cámara: busca un movimiento rápido de muñeca hacia otra persona en 6 lecturas durante 700 ms. “Sin amenaza confirmada” significa que esos patrones no se han cumplido; no garantiza que el entorno sea seguro.</p>
+<button id="panic" class="panic" type="button">ACTIVAR PÁNICO MANUAL</button>
+<p class="hint" id="panicStatus" role="status">La alarma automática se activa tras confirmar dos frases de amenaza en 8 segundos o movimiento rápido sostenido de una persona hacia otra; se apaga 1 segundo después de la última detección. La alarma manual permanece activa hasta apagarla.</p>
+<button id="stopAlarm" class="panic-stop" type="button" hidden>Desactivar alarma</button>
+<button id="shareLocation" type="button">ENVIAR UBICACIÓN POR WHATSAPP</button>
+<button id="copyMessage" type="button">COPIAR MENSAJE Y UBICACIÓN</button>
+<a class="call-emergency" href="tel:911">LLAMAR AL 911 · ECUADOR</a>
+<p class="mode-indicator" id="whatsappMode">WhatsApp: comprobando modo de envío…</p>
+<p class="hint" id="shareStatus" role="status" aria-live="polite">Se informará si el envío requiere confirmación manual en WhatsApp.</p>
+<button id="runDiagnostics" type="button">VERIFICAR SENSORES · SIN ENVIAR ALERTA</button>
+<ul id="diagnosticResults" class="diagnostic-results" hidden></ul>
+</div>
+<div class="location-panel">
+<h3>UBICACIÓN / MAPA</h3>
+<label for="address">Dirección del lugar</label>
+<input id="address" maxlength="250" placeholder="Esperando ubicación..." readonly aria-live="polite">
+<p class="hint" id="addressStatus" role="status">La dirección aparecerá automáticamente al obtener la ubicación.</p>
+<button id="location" type="button">Activar ubicación en vivo</button>
+<p class="hint" id="locationStatus" role="status">Ubicación en vivo apagada.</p>
+<p class="network-status" id="networkStatus" role="status">Conexión de red: comprobando…</p>
+<div id="mapPlaceholder" class="map-placeholder" role="status">
+<span class="map-crosshair" aria-hidden="true"></span>
+<span>MAPA EN ESPERA</span>
+<small>Activa la ubicación para mostrar el mapa</small>
+</div>
+<iframe id="liveMap" title="Mapa de tu ubicación actual" loading="lazy" hidden></iframe>
+<a id="openMap" href="#" target="_blank" rel="noopener noreferrer" hidden>Abrir mi ubicación actual en Google Maps</a>
+</div>
+<p class="hint map-note">La dirección aproximada se consulta en OpenStreetMap; para ello se envían las coordenadas. © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>.</p>
+<h3>Contactos de emergencia</h3>
+<p class="hint" id="primaryContactInfo">La cuenta principal recibe los avisos antes que los contactos secundarios.</p>
+<form id="contactForm" class="contact-form">
+<div class="contact-field">
+<label for="contactName">Nombre</label>
+<input id="contactName" type="text" maxlength="80" required>
+</div>
+<div class="contact-field">
+<label for="contactWhatsapp">WhatsApp de emergencia</label>
+<input id="contactWhatsapp" type="tel" inputmode="tel" autocomplete="tel" maxlength="20" pattern="[+0-9 ()-]{9,20}" placeholder="+593 983 625 739" required>
+</div>
+<button type="submit">Agregar contacto</button>
+</form>
+<p id="contactStatus" class="hint" role="status" aria-live="polite"></p>
+<div id="contacts"><p>No hay contactos registrados.</p></div>
+<p class="hint">Solo se guardan amenazas reconocidas por voz y posibles agresiones detectadas automáticamente. Los cuadros transparentes siguen las manos mientras la cámara está encendida.</p>
+<p id="status" role="status" aria-live="polite"></p>
+<button id="retry" hidden>Reintentar guardado</button>
+</section>
+</div>
+<section class="card history">
+<div class="section-head">
+<h2>Historial y evidencias</h2>
+<div class="history-controls">
+<button id="clearHistory" class="danger" type="button">Eliminar todo el historial</button>
+<button id="refresh" type="button">Actualizar</button>
+</div>
+</div>
+<p class="hint retention-note">Se guardan fecha y hora, tipo de detección, texto reconocido por voz cuando aplica, coordenadas y hasta 3 fotos JPEG de cuadros si la cámara está activa. No se graban audio ni video continuo y no se calcula un porcentaje de confianza. Las alertas y fotos se conservan en este equipo hasta que las elimines. Puedes borrar un registro o todo el historial; ambas acciones piden confirmación.</p>
+<div id="history"><p>Cargando historial…</p></div>
+</section>
+</main>
+</body>
+</html>
