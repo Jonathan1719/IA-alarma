@@ -1,16 +1,20 @@
 const cdn = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
-const model = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const model = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task';
 const handModel = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+export function scaledFrameDimensions(width, height, maxDimension = 640) {
+  const scale = Math.min(1, maxDimension / Math.max(width, height));
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
 const confidenceOf = point => point?.visibility ?? point?.presence;
 const visible = point => {
   if (!point) return false;
   const confidence = confidenceOf(point);
   return confidence === undefined || (Number.isFinite(confidence) && confidence >= 0.25);
-};
-const confidentlyVisible = point => {
-  const confidence = confidenceOf(point);
-  return Number.isFinite(confidence) && confidence >= 0.55;
 };
 const clamp = value => Math.max(0, Math.min(1, value));
 const threatPhrases = [
@@ -19,12 +23,23 @@ const threatPhrases = [
   /\bte voy a dar (?:un tiro|una golpiza)\b/,
   /\bvas a arrepentirte\b/,
 ];
+const selfHarmPhrases = [
+  /\bme (?:estoy )?haciendo dano\b/,
+  /\b(?:quiero hacerme dano|me quiero hacer dano)\b/,
+  /\bme voy a cortar\b/,
+  /\b(?:quiero cortarme|me quiero cortar)\b/,
+  /\b(?:quiero suicidarme|me quiero suicidar|me voy a suicidar)\b/,
+  /\b(?:quiero quitarme la vida|me quiero quitar la vida|me voy a quitar la vida)\b/,
+];
 
 async function createTracker(files, PoseLandmarker, HandLandmarker, delegate) {
   const pose = await PoseLandmarker.createFromOptions(files, {
     baseOptions: {modelAssetPath: model, delegate},
     runningMode: 'VIDEO',
     numPoses: 3,
+    minPoseDetectionConfidence: 0.35,
+    minPosePresenceConfidence: 0.35,
+    minTrackingConfidence: 0.35,
   });
   try {
     const hands = await HandLandmarker.createFromOptions(files, {
@@ -40,7 +55,8 @@ async function createTracker(files, PoseLandmarker, HandLandmarker, delegate) {
 }
 
 export async function loadTracker() {
-  const {FilesetResolver, PoseLandmarker, HandLandmarker} = await import(cdn + '/vision_bundle.mjs');
+  const {FilesetResolver, PoseLandmarker, HandLandmarker} =
+    await import(cdn + '/vision_bundle.mjs');
   const files = await FilesetResolver.forVisionTasks(cdn + '/wasm');
   try {
     return await createTracker(files, PoseLandmarker, HandLandmarker, 'GPU');
@@ -126,39 +142,138 @@ export function updateIncidentEvents(state, detected, now, windowMs, rearmMs) {
   return {events, active: detected, lastEvent};
 }
 
-export function possibleIncident(tracks) {
-  const detected = tracks.some((track, index) => track.wrists.some((wrist, hand) => {
-    if (!track.motionEligible || !wrist || track.speed[hand] < 2.2) return false;
+export function classifyPossibleAction(tracks) {
+  for (const [index, track] of tracks.entries()) {
+    if (!track.motionEligible) continue;
+    const head = track.landmarks[0];
+    const defensiveHands = track.arms.map(([shoulder, , wrist]) =>
+      Boolean(head && shoulder && wrist
+        && distance(wrist, head) < track.scale * 0.9
+        && wrist.y < shoulder.y + track.scale * 0.3));
+    if (defensiveHands.filter(Boolean).length === 2) return 'defensa';
 
-    const elbow = track.elbows[hand];
-    const wristDistance = distance(wrist, track.center);
-    const elbowDistance = elbow ? distance(elbow, track.center) : 0;
-    const armExtended = wristDistance > track.scale * 0.55 &&
-      (!elbow || wristDistance > elbowDistance * 0.75);
-    if (!armExtended) return false;
+    const movingBlock = track.arms.some(([shoulder, elbow, wrist], hand) =>
+      Boolean(head && shoulder && elbow && wrist
+        && track.speed[hand] >= 3.2
+        && distance(wrist, head) < track.scale * 1.1
+        && wrist.y < shoulder.y + track.scale * 0.3));
+    if (movingBlock) return 'bloqueo';
 
-    return tracks.some((other, otherIndex) => {
-      if (otherIndex === index) return false;
-      const paddingX = other.scale * 0.35;
-      const paddingY = other.scale * 0.35;
-      if (wrist.x >= other.box.left - paddingX && wrist.x <= other.box.right + paddingX &&
-          wrist.y >= other.box.top - paddingY && wrist.y <= other.box.bottom + paddingY) {
-        return true;
+    for (const [hand, wrist] of track.wrists.entries()) {
+      if (!wrist || track.speed[hand] < 4.0) continue;
+      const elbow = track.elbows[hand];
+      const wristDistance = distance(wrist, track.center);
+      const elbowDistance = elbow ? distance(elbow, track.center) : 0;
+      if (wristDistance <= track.scale * 0.55
+          || (elbow && wristDistance <= elbowDistance * 0.75)) {
+        continue;
       }
 
-      const velocity = track.velocity?.[hand];
-      if (!velocity) return false;
-      const dx = other.center.x - wrist.x;
-      const dy = other.center.y - wrist.y;
-      const distanceToOther = Math.hypot(dx, dy);
-      if (distanceToOther >= other.scale * 1.35) return false;
-      const movingTowardOther = (velocity.x * dx + velocity.y * dy) /
-        (Math.hypot(velocity.x, velocity.y) * Math.max(distanceToOther, 0.001));
-      return movingTowardOther > 0.55;
-    });
-  }));
+      const possibleImpact = tracks.some((other, otherIndex) =>
+        otherIndex !== index && other.box
+        && wrist.x >= other.box.left && wrist.x <= other.box.right
+        && wrist.y >= other.box.top && wrist.y <= other.box.bottom);
+      const directedAtPerson = possibleImpact || tracks.some((other, otherIndex) => {
+        if (otherIndex === index) return false;
+        if (!other.box) return false;
+        const paddingX = other.scale * 0.35;
+        const paddingY = other.scale * 0.35;
+        if (wrist.x >= other.box.left - paddingX && wrist.x <= other.box.right + paddingX
+            && wrist.y >= other.box.top - paddingY && wrist.y <= other.box.bottom + paddingY) {
+          return true;
+        }
+        const velocity = track.velocity?.[hand];
+        if (!velocity) return false;
+        const dx = other.center.x - wrist.x;
+        const dy = other.center.y - wrist.y;
+        const distanceToOther = Math.hypot(dx, dy);
+        if (distanceToOther >= other.scale * 1.35) return false;
+        const movingTowardOther = (velocity.x * dx + velocity.y * dy) /
+          (Math.hypot(velocity.x, velocity.y) * Math.max(distanceToOther, 0.001));
+        return movingTowardOther > 0.55;
+      });
+      return possibleImpact ? 'impacto-posible'
+        : directedAtPerson ? 'golpe-dirigido' : 'golpe-posible';
+    }
+  }
+  return null;
+}
 
-  return detected;
+export function weaponsNearPerson(detections, tracks, sourceWidth, sourceHeight) {
+  if (!sourceWidth || !sourceHeight || !tracks.length) return [];
+
+  return detections.filter(detection => {
+    const box = detection.box;
+    if (!box || ![box.left, box.top, box.right, box.bottom].every(Number.isFinite)
+        || box.right <= box.left || box.bottom <= box.top) {
+      return false;
+    }
+    const weaponBox = {
+      left: box.left / sourceWidth,
+      top: box.top / sourceHeight,
+      right: box.right / sourceWidth,
+      bottom: box.bottom / sourceHeight,
+    };
+
+    return tracks.some(track => {
+      const personBox = track.box;
+      if (!personBox
+          || ![personBox.left, personBox.top, personBox.right, personBox.bottom].every(Number.isFinite)) {
+        return false;
+      }
+      const margin = Math.max(0.025, Math.min(0.08, (track.scale || 0.1) * 0.25));
+      return weaponBox.right >= personBox.left - margin
+        && weaponBox.left <= personBox.right + margin
+        && weaponBox.bottom >= personBox.top - margin
+        && weaponBox.top <= personBox.bottom + margin;
+    });
+  });
+}
+
+export function weaponsHeldInHand(detections, hands, sourceWidth, sourceHeight) {
+  if (!sourceWidth || !sourceHeight || !hands.length) return [];
+  const handPoints = hands.flatMap(hand => hand.filter(point =>
+    point && Number.isFinite(point.x) && Number.isFinite(point.y)));
+  if (!handPoints.length) return [];
+
+  return detections.filter(detection => {
+    const box = detection.box;
+    if (!box || ![box.left, box.top, box.right, box.bottom].every(Number.isFinite)
+        || box.right <= box.left || box.bottom <= box.top) {
+      return false;
+    }
+    const marginX = Math.max(8, (box.right - box.left) * 0.08) / sourceWidth;
+    const marginY = Math.max(8, (box.bottom - box.top) * 0.08) / sourceHeight;
+    return handPoints.some(point => {
+      const x = point.x * sourceWidth;
+      const y = point.y * sourceHeight;
+      return x >= box.left - marginX * sourceWidth
+        && x <= box.right + marginX * sourceWidth
+        && y >= box.top - marginY * sourceHeight
+        && y <= box.bottom + marginY * sourceHeight;
+    });
+  });
+}
+
+export function weaponAlertReady(consecutiveDetections) {
+  return consecutiveDetections >= 2;
+}
+
+export function persistentWeaponDetections(previous, current, minimumScore = 0.45) {
+  const overlap = (first, second) => {
+    const firstArea = Math.max(0, first.right - first.left) * Math.max(0, first.bottom - first.top);
+    const secondArea = Math.max(0, second.right - second.left) * Math.max(0, second.bottom - second.top);
+    if (!firstArea || !secondArea) return 0;
+    const width = Math.max(0, Math.min(first.right, second.right) - Math.max(first.left, second.left));
+    const height = Math.max(0, Math.min(first.bottom, second.bottom) - Math.max(first.top, second.top));
+    const intersection = width * height;
+    return intersection / (firstArea + secondArea - intersection);
+  };
+  return current.filter(detection => detection.score >= minimumScore
+    && previous.some(prior => prior.label === detection.label
+      && prior.score >= minimumScore
+      && prior.box && detection.box
+      && overlap(prior.box, detection.box) >= 0.15));
 }
 
 export function containsThreatPhrase(transcript) {
@@ -170,6 +285,15 @@ export function containsThreatPhrase(transcript) {
   return threatPhrases.some(pattern => pattern.test(text));
 }
 
+export function containsSelfHarmPhrase(transcript) {
+  const text = transcript.toLocaleLowerCase('es-EC').normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+  if (/\b(?:no|nunca|jamas)\s+(?:me (?:estoy )?haciendo dano|quiero hacerme dano|me quiero hacer dano|me voy a cortar|quiero cortarme|me quiero cortar|quiero suicidarme|me quiero suicidar|me voy a suicidar|quiero quitarme la vida|me quiero quitar la vida|me voy a quitar la vida)\b/.test(text)) {
+    return false;
+  }
+  return selfHarmPhrases.some(pattern => pattern.test(text));
+}
+
 const handConnections = [
   [0, 1], [1, 2], [2, 3], [3, 4],
   [0, 5], [5, 6], [6, 7], [7, 8],
@@ -179,102 +303,234 @@ const handConnections = [
 ];
 
 const poseConnections = [
-  [11, 12], [11, 13], [13, 15], [15, 17], [15, 19], [15, 21], [17, 19],
-  [12, 14], [14, 16], [16, 18], [16, 20], [16, 22], [18, 20],
+  [11, 12], [11, 13], [13, 15],
+  [12, 14], [14, 16],
   [11, 23], [12, 24], [23, 24], [23, 25], [24, 26], [25, 27], [26, 28],
   [27, 29], [28, 30], [29, 31], [30, 32], [27, 31], [28, 32],
 ];
-const poseLandmarkIndices = [...new Set(poseConnections.flat())];
+const poseLandmarkIndices = [
+  11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+];
 
 export function drawPose(ctx, tracks) {
   const {width, height} = ctx.canvas;
   ctx.save();
-  ctx.lineWidth = Math.max(2, width / 320);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.strokeStyle = '#38bdf8';
-  ctx.fillStyle = ctx.strokeStyle;
 
   for (const track of tracks) {
     const points = (track.landmarks || []).map(point => point && ({
       x: point.x * width,
       y: point.y * height,
     }));
+
+    const shoulders = [points[11], points[12]];
+    const hips = [points[23], points[24]];
+    let torsoBottom = hips;
+    let estimatedTorso = false;
+    if (shoulders.every(Boolean) && !hips.every(Boolean)) {
+      const shoulderWidth = distance(shoulders[0], shoulders[1]);
+      if (shoulderWidth > 0) {
+        const across = {
+          x: (shoulders[1].x - shoulders[0].x) / shoulderWidth,
+          y: (shoulders[1].y - shoulders[0].y) / shoulderWidth,
+        };
+        let down = {x: -across.y, y: across.x};
+        if (down.y < 0) down = {x: -down.x, y: -down.y};
+        const shoulderCenter = {
+          x: (shoulders[0].x + shoulders[1].x) / 2,
+          y: (shoulders[0].y + shoulders[1].y) / 2,
+        };
+        const depth = Math.min(shoulderWidth * 0.85, height - shoulderCenter.y - 2);
+        const halfWidth = shoulderWidth * 0.34;
+        if (depth > shoulderWidth * 0.2) {
+          const lowerCenter = {
+            x: shoulderCenter.x + down.x * depth,
+            y: shoulderCenter.y + down.y * depth,
+          };
+          torsoBottom = [
+            {
+              x: lowerCenter.x - across.x * halfWidth,
+              y: lowerCenter.y - across.y * halfWidth,
+            },
+            {
+              x: lowerCenter.x + across.x * halfWidth,
+              y: lowerCenter.y + across.y * halfWidth,
+            },
+          ];
+          estimatedTorso = true;
+        }
+      }
+    }
+    if (shoulders.every(Boolean) && torsoBottom.every(Boolean)) {
+      ctx.beginPath();
+      ctx.moveTo(shoulders[0].x, shoulders[0].y);
+      ctx.lineTo(shoulders[1].x, shoulders[1].y);
+      ctx.lineTo(torsoBottom[1].x, torsoBottom[1].y);
+      ctx.lineTo(torsoBottom[0].x, torsoBottom[0].y);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.65)';
+      ctx.lineWidth = Math.max(1.5, width / 400);
+      ctx.setLineDash(estimatedTorso ? [7, 6] : []);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
     ctx.beginPath();
     for (const [from, to] of poseConnections) {
       if (!points[from] || !points[to]) continue;
       ctx.moveTo(points[from].x, points[from].y);
       ctx.lineTo(points[to].x, points[to].y);
     }
+    ctx.strokeStyle = 'rgba(3, 18, 31, 0.88)';
+    ctx.lineWidth = Math.max(6, width / 100);
     ctx.stroke();
-    const leftEar = points[7];
-    const rightEar = points[8];
-    const leftShoulder = points[11];
-    const rightShoulder = points[12];
-    if (leftEar && rightEar && leftShoulder && rightShoulder &&
-        confidentlyVisible(track.landmarks[7]) && confidentlyVisible(track.landmarks[8])) {
-      const earDistance = Math.hypot(leftEar.x - rightEar.x, leftEar.y - rightEar.y);
-      const shoulderWidth = distance(leftShoulder, rightShoulder);
-      if (shoulderWidth > 0 && earDistance >= shoulderWidth * 0.12 &&
-          earDistance <= shoulderWidth * 0.65) {
-        const headCenterX = (leftEar.x + rightEar.x) / 2;
-        const headCenterY = (leftEar.y + rightEar.y) / 2;
-        const headRadiusX = earDistance * 0.75;
-        const headRadiusY = earDistance * 0.9;
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = Math.max(2.5, width / 240);
+    ctx.stroke();
+
+    const ears = [points[7], points[8]];
+    const nose = points[0];
+    const shoulderWidth = shoulders.every(Boolean) ? distance(shoulders[0], shoulders[1]) : 0;
+    const earDistance = ears.every(Boolean) ? distance(ears[0], ears[1]) : 0;
+    const plausibleEars = earDistance > width * 0.025
+      && earDistance < width * 0.2
+      && (!shoulderWidth || earDistance < shoulderWidth * 0.65);
+    const headWidth = plausibleEars ? earDistance : shoulderWidth * 0.38;
+    if (headWidth > width * 0.025 && headWidth < width * 0.2) {
+      const anchor = plausibleEars
+        ? {
+            x: (ears[0].x + ears[1].x) / 2,
+            y: (ears[0].y + ears[1].y) / 2,
+          }
+        : nose;
+      const head = anchor && {x: anchor.x, y: anchor.y - headWidth * 0.08};
+      const shoulderCenter = shoulders.every(Boolean)
+        ? {
+            x: (shoulders[0].x + shoulders[1].x) / 2,
+            y: (shoulders[0].y + shoulders[1].y) / 2,
+          }
+        : null;
+      const headPositionIsPlausible = head
+        && (!shoulderCenter
+          || (shoulderCenter.y - head.y > shoulderWidth * 0.12
+            && Math.abs(head.x - shoulderCenter.x) < shoulderWidth * 0.65));
+      if (headPositionIsPlausible) {
         ctx.beginPath();
-        ctx.ellipse(headCenterX, headCenterY, headRadiusX, headRadiusY, 0, 0, Math.PI * 2);
+        ctx.ellipse(
+          head.x,
+          head.y,
+          headWidth * 0.48,
+          headWidth * 0.59,
+          0,
+          0,
+          Math.PI * 2,
+        );
+        ctx.strokeStyle = 'rgba(3, 18, 31, 0.88)';
+        ctx.lineWidth = Math.max(6, width / 100);
         ctx.stroke();
-        const shoulderCenterY = (leftShoulder.y + rightShoulder.y) / 2;
-        if (shoulderCenterY > headCenterY + headRadiusY) {
-          ctx.beginPath();
-          ctx.moveTo(headCenterX, headCenterY + headRadiusY);
-          ctx.lineTo((leftShoulder.x + rightShoulder.x) / 2, shoulderCenterY);
-          ctx.stroke();
-        }
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = Math.max(2.5, width / 240);
+        ctx.stroke();
       }
     }
+
     for (const index of poseLandmarkIndices) {
       const point = points[index];
       if (!point) continue;
       ctx.beginPath();
-      ctx.arc(point.x, point.y, ctx.lineWidth, 0, Math.PI * 2);
+      ctx.arc(point.x, point.y, Math.max(3, width / 180), 0, Math.PI * 2);
+      ctx.fillStyle = '#dff7ff';
       ctx.fill();
+      ctx.strokeStyle = '#0284c7';
+      ctx.lineWidth = Math.max(1.5, width / 400);
+      ctx.stroke();
     }
   }
 
   ctx.restore();
 }
 
+export function drawObjectDetections(ctx, detections, sourceWidth, sourceHeight) {
+  if (!sourceWidth || !sourceHeight) return;
+  const scaleX = ctx.canvas.width / sourceWidth;
+  const scaleY = ctx.canvas.height / sourceHeight;
+  ctx.save();
+  ctx.strokeStyle = '#ff314f';
+  ctx.lineWidth = Math.max(5, ctx.canvas.width / 180);
+  ctx.font = `${Math.max(14, ctx.canvas.width / 80)}px system-ui, sans-serif`;
+  ctx.textBaseline = 'middle';
+  for (const detection of detections) {
+    const box = detection.box;
+    if (!box || ![box.left, box.top, box.right, box.bottom].every(Number.isFinite)
+        || typeof detection.label !== 'string' || !Number.isFinite(detection.score)) {
+      continue;
+    }
+    const left = box.left * scaleX;
+    const top = box.top * scaleY;
+    const width = (box.right - box.left) * scaleX;
+    const height = (box.bottom - box.top) * scaleY;
+    ctx.fillStyle = 'rgba(255, 49, 79, 0.12)';
+    ctx.fillRect(left, top, width, height);
+    ctx.strokeRect(left, top, width, height);
+    const proximity = detection.nearPerson ? ' · cerca de persona' : '';
+    const label = `${detection.label} · puntaje ${Math.round(detection.score * 100)}%${proximity}`;
+    const labelWidth = ctx.measureText(label).width + 10;
+    const labelTop = Math.max(0, top - 22);
+    ctx.fillStyle = '#ff314f';
+    ctx.fillRect(left, labelTop, labelWidth, 22);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, left + 5, labelTop + 11);
+  }
+  ctx.restore();
+}
+
 export function drawHands(ctx, hands, debug = false, clear = true) {
   const {width, height} = ctx.canvas;
+  ctx.save();
   if (clear) ctx.clearRect(0, 0, width, height);
-  ctx.lineWidth = Math.max(2, width / 350);
-  ctx.strokeStyle = '#38bdf8';
-  ctx.fillStyle = debug ? '#ff2d55' : ctx.strokeStyle;
-  const radius = ctx.lineWidth * 1.5;
+  const accent = debug ? '#ff2d55' : '#38bdf8';
+  const outlineWidth = Math.max(5, width / 120);
+  const boneWidth = Math.max(2, width / 300);
+  const palmIndices = [0, 5, 9, 13, 17];
 
   for (const landmarks of hands) {
     if (landmarks.length !== 21) continue;
     const points = landmarks.map(({x, y}) => ({x: x * width, y: y * height}));
-    const xs = points.map(point => point.x);
-    const ys = points.map(point => point.y);
-    const padding = Math.max(4, width / 100);
-    const left = Math.max(0, Math.min(...xs) - padding);
-    const top = Math.max(0, Math.min(...ys) - padding);
-    const right = Math.min(width, Math.max(...xs) + padding);
-    const bottom = Math.min(height, Math.max(...ys) + padding);
-    ctx.strokeRect(left, top, right - left, bottom - top);
+
+    ctx.beginPath();
+    for (const [index, pointIndex] of palmIndices.entries()) {
+      const point = points[pointIndex];
+      if (index === 0) ctx.moveTo(point.x, point.y);
+      else ctx.lineTo(point.x, point.y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = debug ? 'rgba(255, 45, 85, 0.16)' : 'rgba(56, 189, 248, 0.16)';
+    ctx.fill();
 
     ctx.beginPath();
     for (const [from, to] of handConnections) {
       ctx.moveTo(points[from].x, points[from].y);
       ctx.lineTo(points[to].x, points[to].y);
     }
+    ctx.strokeStyle = 'rgba(3, 18, 31, 0.9)';
+    ctx.lineWidth = outlineWidth;
     ctx.stroke();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = boneWidth;
+    ctx.stroke();
+
+    ctx.lineWidth = Math.max(1.5, width / 420);
     for (const {x, y} of points) {
       ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.arc(x, y, Math.max(2, width / 420), 0, Math.PI * 2);
+      ctx.fillStyle = '#e0f7ff';
       ctx.fill();
+      ctx.strokeStyle = accent;
+      ctx.stroke();
     }
   }
+  ctx.restore();
 }

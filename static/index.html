@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Alerta IA | Monitor local</title>
-<link rel="stylesheet" href="/style.css">
-<script type="module" src="/app.js"></script>
+<link rel="stylesheet" href="/style.css?v=20261209-false-alarms-3">
+<script type="module" src="/app.js?v=20261209-manual-whatsapp-1"></script>
 </head>
 <body>
 <header>
@@ -48,10 +48,10 @@
 <div class="section-head"><div><span class="eyebrow">LIVE FEED / 01</span><h2>Cámara en vivo</h2></div><span id="camState">Apagada</span></div>
 <div class="camera-pair">
 <div><h3>Seguimiento de cuerpo y manos</h3>
-<div class="viewer tracking-viewer" id="trackingViewer"><video id="video" muted playsinline></video><canvas id="overlay"></canvas><p id="placeholder">Cámara apagada</p></div>
+<div class="viewer tracking-viewer" id="trackingViewer"><video id="video" muted playsinline></video><canvas id="overlay"></canvas><div class="detection-alert-box" id="detectionAlertBox" hidden role="alert" aria-live="assertive"><strong>ALERTA · POSIBLE ACCIÓN</strong><span id="detectionAlertText"></span></div><p id="placeholder">Cámara apagada</p></div>
 </div>
 <div><h3>Vista normal</h3>
-<div class="viewer"><video id="plainVideo" muted playsinline></video><p id="plainCameraPlaceholder" class="plain-placeholder">Cámara apagada</p></div>
+<div class="viewer"><video id="plainVideo" muted playsinline></video><canvas id="plainOverlay"></canvas><p id="plainCameraPlaceholder" class="plain-placeholder">Cámara apagada</p></div>
 </div>
 </div>
 <div class="controls">
@@ -59,8 +59,10 @@
 <label class="level" for="level">Nivel de audio <meter id="level" min="0" max="1" value="0"></meter></label>
 </div>
 <p class="hint" id="tracking" role="status">Encuadra a la persona de cabeza a pies para ver el esqueleto completo.</p>
+<p class="tracking-performance" id="trackingPerformance" role="status" aria-live="polite">Análisis IA apagado.</p>
+<p class="weapon-status" id="weaponStatus" role="status" aria-live="polite">Detector local OWLv2 apagado.</p>
 <button id="speech" type="button">Activar detección de amenazas por voz</button>
-<p class="hint" id="speechStatus" role="status">Se inicia automáticamente. Chrome puede procesar audio mediante su servicio; solo se guarda el texto coincidente, no grabaciones. Requiere dos detecciones de frases de amenaza en 8 segundos para confirmar.</p>
+<p class="hint" id="speechStatus" role="status">Se inicia automáticamente. Chrome puede procesar audio mediante su servicio; solo se guarda el texto coincidente, no grabaciones. Las amenazas requieren dos frases en 8 segundos; una frase explícita de autolesión activa la alarma de inmediato.</p>
 </section>
 <div class="location-panel admin-only" id="adminLocation">
 <h3>UBICACIÓN / MAPA</h3>
@@ -91,15 +93,15 @@
 <p id="alarmState" class="alarm-readout" data-state="off" role="status" aria-live="polite">EN ESPERA</p>
 <p id="voiceConfirmation" class="confirm-readout">Voz: esperando detección.</p>
 <p id="motionConfirmation" class="confirm-readout">Movimiento: esperando detección.</p>
-<p class="hint detection-help">Voz: requiere 2 frases configuradas en 8 s. Cámara: sigue brazos y manos; requiere 2 movimientos rápidos de brazo hacia otra persona en 1,5 s. Un golpe único o una persona fuera de cuadro puede no detectarse. “Sin amenaza confirmada” no garantiza que el entorno sea seguro.</p>
+<p class="hint detection-help">Voz: requiere 2 frases de amenaza en 8 s; una frase explícita de autolesión (por ejemplo, “me estoy haciendo daño”) activa la alarma si el reconocimiento de voz está encendido. Cámara: busca golpes rápidos dirigidos, bloqueos y posturas defensivas; la guardia estática se muestra como aviso, pero no activa la alarma. No puede confirmar que alguien haya sido golpeado ni detectar todas las agresiones. OWLv2 busca varias armas; si detecta un objeto cerca de una mano, indica “en la mano” como estimación. El video está espejado, pero el texto del aviso permanece legible y no se dibujan cajas sobre la imagen. Es experimental y puede equivocarse; revisa visualmente y no lo uses como garantía de seguridad.</p>
 <button id="panic" class="panic" type="button">ACTIVAR PÁNICO MANUAL</button>
-<p class="hint" id="panicStatus" role="status">La alarma automática se activa tras confirmar dos frases de amenaza en 8 segundos o dos movimientos rápidos de brazo hacia otra persona en 1,5 segundos; se apaga 1 segundo después de la última detección. La alarma manual permanece activa hasta apagarla.</p>
+<p class="hint" id="panicStatus" role="status">La alarma automática se activa tras confirmar dos frases de amenaza en 8 segundos, reconocer una frase explícita de autolesión, un movimiento rápido de brazo hacia otra persona o detectar un arma/objeto cortante. Si la caja del objeto está cerca del cuerpo, lo indica como posible riesgo, no como intención confirmada. Se apaga 2.5 segundos después de la última detección. La alarma manual permanece activa hasta apagarla.</p>
 <button id="stopAlarm" class="panic-stop" type="button" hidden>Desactivar alarma</button>
 <button id="shareLocation" type="button">ENVIAR UBICACIÓN POR WHATSAPP</button>
 <button id="copyMessage" type="button">COPIAR MENSAJE Y UBICACIÓN</button>
 <a class="call-emergency" href="tel:911">LLAMAR AL 911 · ECUADOR</a>
 <p class="mode-indicator" id="whatsappMode">WhatsApp: comprobando modo de envío…</p>
-<p class="hint" id="shareStatus" role="status" aria-live="polite">Se informará si el envío requiere confirmación manual en WhatsApp.</p>
+<p class="hint" id="shareStatus" role="status" aria-live="polite">Los mensajes de WhatsApp se preparan aquí; debes confirmar Enviar en cada chat.</p>
 <button id="runDiagnostics" type="button">VERIFICAR SENSORES · SIN ENVIAR ALERTA</button>
 <ul id="diagnosticResults" class="diagnostic-results" hidden></ul>
 </div>
@@ -124,7 +126,7 @@
 <h3>Necesito ayuda</h3>
 <button id="userPanic" class="panic" type="button">ENVIAR ALERTA DE PÁNICO</button>
 <button id="userStopAlarm" class="panic-stop" type="button" hidden>Apagar alarma local</button>
-<p id="userStatus" class="hint" role="status" aria-live="polite">Al activar pánico se guardarán capturas y se enviará la ubicación al administrador.</p>
+<p id="userStatus" class="hint" role="status" aria-live="polite">Al activar pánico se guardarán capturas y ubicación; WhatsApp abrirá un mensaje para que elijas destinatario y confirmes Enviar.</p>
 </div>
 <div class="location-panel">
 <h3>Mi ubicación en vivo</h3>
@@ -138,7 +140,7 @@
 </div>
 </section>
 <h3>Contactos de emergencia</h3>
-<p class="hint" id="primaryContactInfo">La cuenta principal recibe los avisos antes que los contactos secundarios.</p>
+<p class="hint" id="primaryContactInfo">Los mensajes se preparan para la cuenta y los contactos agregados. Debes abrir cada chat y pulsar Enviar.</p>
 <form id="contactForm" class="contact-form">
 <div class="contact-field">
 <label for="contactName">Nombre</label>

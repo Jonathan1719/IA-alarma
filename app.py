@@ -21,7 +21,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode, urlsplit
 
+from dotenv import load_dotenv
+from weapon_detector import WeaponDetectorUnavailable, detect_weapon_objects
+
 ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env")
 DB = Path(os.environ.get("ALARMA_DB", ROOT / "datos" / "alertas.sqlite3"))
 PORT = int(os.environ.get("PORT", os.environ.get("ALARMA_PORT", 8000)))
 HOST = os.environ.get(
@@ -103,18 +107,6 @@ def normalize_whatsapp(value):
     return local_number, api_number
 
 
-def whatsapp_cloud_configured():
-    required = (
-        "WHATSAPP_API_VERSION",
-        "WHATSAPP_PHONE_NUMBER_ID",
-        "WHATSAPP_ACCESS_TOKEN",
-        "WHATSAPP_TEMPLATE",
-    )
-    return all(os.getenv(name, "").strip() for name in required) and bool(
-        re.fullmatch(r"v\d+\.\d+", os.getenv("WHATSAPP_API_VERSION", "").strip())
-    )
-
-
 def has_account():
     with closing(sqlite3.connect(DB)) as db:
         return db.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
@@ -144,74 +136,7 @@ def deliver_email(subject, address, maps, recipient, details):
 
 
 def deliver_whatsapp(subject, address, maps, recipient, details):
-    required_settings = (
-        ("version", "WHATSAPP_API_VERSION"),
-        ("phone_id", "WHATSAPP_PHONE_NUMBER_ID"),
-        ("token", "WHATSAPP_ACCESS_TOKEN"),
-        ("template", "WHATSAPP_TEMPLATE"),
-    )
-    settings = {
-        key: os.getenv(env_name, "").strip()
-        for key, env_name in required_settings
-    }
-    missing = [env_name for key, env_name in required_settings if not settings[key]]
-    if missing:
-        return ("WhatsApp: requiere API oficial de Meta; faltan variables en el servidor: "
-                + ", ".join(missing))
-    if not re.fullmatch(r"v\d+\.\d+", settings["version"]):
-        return "WhatsApp: versión de API inválida"
-    try:
-        _, api_recipient = normalize_whatsapp(recipient)
-        alert_text = (
-            subject
-            if not details or details.casefold().startswith(subject.casefold())
-            else f"{subject}: {details}"
-        )
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": api_recipient,
-            "type": "template",
-            "template": {
-                "name": settings["template"],
-                "language": {"code": os.getenv("WHATSAPP_TEMPLATE_LANGUAGE", "es")},
-                "components": [{
-                    "type": "body",
-                    "parameters": [
-                        {"type": "text", "text": alert_text},
-                        {"type": "text", "text": address or "No indicada"},
-                        {"type": "text", "text": maps or "Ubicación no disponible"},
-                    ],
-                }],
-            },
-        }
-        request = Request(
-            f"https://graph.facebook.com/{settings['version']}/{settings['phone_id']}/messages",
-            data=json.dumps(payload).encode(),
-            headers={
-                "Authorization": f"Bearer {settings['token']}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        with urlopen(request, timeout=10):
-            return "WhatsApp: aceptado por la API"
-    except HTTPError as error:
-        try:
-            response = json.loads(error.read().decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            response = {}
-        api_error = response.get("error", {})
-        if isinstance(api_error, dict) and api_error.get("message"):
-            code = api_error.get("code")
-            code_text = f", código {code}" if code is not None else ""
-            return f"WhatsApp: Meta rechazó el envío (HTTP {error.code}{code_text}): {api_error['message']}"
-        return f"WhatsApp: la API rechazó el envío (HTTP {error.code})"
-    except URLError as error:
-        return f"WhatsApp: no se pudo conectar con Meta ({error.reason})"
-    except OSError:
-        return "WhatsApp: error de red o tiempo agotado al conectar con Meta"
-    except ValueError:
-        return "WhatsApp: configuración inválida"
+    return "WhatsApp: pendiente de envío manual desde la página"
 
 
 def whatsapp_recipients(primary_whatsapp):
@@ -301,6 +226,16 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             raise ValueError()
         return payload
+
+    def read_image_payload(self, max_size=1_000_000):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError as error:
+            raise ValueError("Tamaño de imagen no válido.") from error
+        if (not 0 < size <= max_size
+                or self.headers.get_content_type() != "image/jpeg"):
+            raise ValueError("Se requiere una imagen JPEG de hasta 1 MB.")
+        return self.rfile.read(size)
 
     def session_token(self):
         cookie = SimpleCookie()
@@ -408,7 +343,7 @@ class Handler(BaseHTTPRequestHandler):
                 "role": identity["role"] if identity is not None else None,
                 "account": account,
                 "contacts": contacts,
-                "whatsapp_mode": "cloud_api" if whatsapp_cloud_configured() else "manual",
+                "whatsapp_mode": "manual",
             })
             return
         if path == "/api/users":
@@ -469,6 +404,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlsplit(self.path).path
         identity = self.session_identity()
+        if path == "/api/detect-objects":
+            if identity is None:
+                self.reply(401, {"error": "Inicia sesión para usar la detección local"})
+                return
+            if identity["role"] != "admin":
+                self.reply(403, {"error": "La detección local está disponible solo para el administrador"})
+                return
+            try:
+                image = self.read_image_payload()
+            except ValueError as error:
+                self.reply(400, {"error": str(error)})
+                return
+            try:
+                detections = detect_weapon_objects(image)
+            except WeaponDetectorUnavailable as error:
+                self.reply(503, {"error": str(error)})
+                return
+            except ImportError as error:
+                self.log_error("Falta una dependencia para la inferencia local de OWLv2: %s", error)
+                self.reply(
+                    503,
+                    {"error": "Falta una dependencia binaria para OWLv2. Inicia la app con Python 3.13 e instala requirements.txt."},
+                )
+                return
+            except (OSError, RuntimeError, ValueError) as error:
+                self.log_error("Falló la inferencia local de OWLv2: %s", error)
+                self.reply(500, {"error": f"Falló la inferencia local de OWLv2: {error}"})
+                return
+            self.reply(200, {"detections": detections})
+            return
         if path == "/api/users":
             if identity is None or identity["role"] != "admin":
                 self.reply(403, {"error": "Solo el administrador puede gestionar usuarios"})

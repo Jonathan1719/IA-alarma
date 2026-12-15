@@ -1,1 +1,6 @@
-# This application uses only Python's standard library.
+python-dotenv>=1.0,<2
+torch>=2.8,<3
+transformers>=5.0,<6
+safetensors>=0.6,<1
+Pillow>=10,<13
+scipy>=1.16,<2

@@ -1,7 +1,8 @@
 import {
-  loadTracker, posesToTracks, possibleIncident, containsThreatPhrase,
-  drawPose, drawHands, updateIncidentEvents,
-} from './tracker.js?v=full-body-skeleton-17';
+  loadTracker, posesToTracks, classifyPossibleAction, containsThreatPhrase, containsSelfHarmPhrase,
+  scaledFrameDimensions, weaponsNearPerson, weaponsHeldInHand, persistentWeaponDetections,
+  weaponAlertReady, drawPose, drawHands, updateIncidentEvents,
+} from './tracker.js?v=owlv2-local-7';
 
 const byId = id => document.getElementById(id);
 const video = byId('video');
@@ -9,6 +10,8 @@ const plainVideo = byId('plainVideo');
 const userVideo = byId('userVideo');
 const overlay = byId('overlay');
 const paint = overlay.getContext('2d');
+const plainOverlay = byId('plainOverlay');
+const plainPaint = plainOverlay.getContext('2d');
 const processedFrame = document.createElement('canvas');
 const processedPaint = processedFrame.getContext('2d');
 const debugHands = new URLSearchParams(location.search).get('debugHands') === '1';
@@ -23,11 +26,14 @@ let whatsappRecipient;
 let camera, microphone, audioContext, detector, detectorPromise, cameraRun = 0;
 let cameraStarting = false, microphoneStarting = false, microphoneRun = 0;
 let sensorsRun = 0;
-let tracks = [], handLandmarks = [], busy = false, pending;
-let overlayHasFrame = false;
+let tracks = [], handLandmarks = [], weaponDetections = [], busy = false, pending;
+let activeMotionDescription = '';
 let trackingAlertTimeout;
-let lastHandFrame = -Infinity, lastHandVideo = -1;
 let lastFrame = 0, lastVideo = -1, incidentEvents = [], lastAuto = -Infinity;
+let performanceWindowStart, performanceFrameCount = 0;
+let lastWeaponFrame = -Infinity, weaponFrames = 0, weaponAlerted = false;
+let lastWeaponCandidates = [];
+let weaponRequestPending = false, weaponRetryAt = 0, weaponRetryDelay = 1000;
 let incidentActive = false, lastIncidentAt = -Infinity;
 let locationWatch, currentLocation, lastKnownLocation, lastMapUpdate = 0;
 const sensorReadings = {cam: undefined, gps: undefined, audio: undefined};
@@ -37,20 +43,29 @@ let speechRecognition, speechEnabled = false, lastVoiceThreat = -Infinity, voice
 let emergencyContacts = [];
 let editingContactId;
 let adminRefreshTimer;
-let sirenContext, sirenTimer, automaticAlarmTimeout, voiceConfirmationTimeout;
+let sirenContext, sirenOscillator, sirenTimer, automaticAlarmTimeout, voiceConfirmationTimeout;
 let alarmActive = false, alarmMode;
-const AUTOMATIC_ALARM_CLEAR_DELAY = 1000;
+const AUTOMATIC_ALARM_CLEAR_DELAY = 2500;
 const INCIDENT_CONFIRMATION_WINDOW = 1500;
 const INCIDENT_REARM_DELAY = 300;
 const INCIDENT_CONFIRMATION_COUNT = 2;
 const VOICE_THREAT_CONFIRMATION_WINDOW = 8000;
 const VOICE_THREAT_CONFIRMATION_COUNT = 2;
+const ACTION_LABELS = {
+  defensa: 'Posible postura defensiva',
+  bloqueo: 'Posible bloqueo',
+  'golpe-dirigido': 'Posible golpe dirigido a otra persona',
+  'impacto-posible': 'Posible golpe con contacto',
+  'golpe-posible': 'Posible golpe o movimiento brusco',
+};
 const GPS_WARNING_ACCURACY = 91;
 const LAST_LOCATION_MAX_AGE = 15 * 60 * 1000;
 
 function whatsappUrl(number, message) {
-  const digits = number.replace(/\D/g, '');
-  const international = digits.startsWith('593') ? digits : `593${digits.replace(/^0/, '')}`;
+  const digits = String(number || '').replace(/\D/g, '');
+  const international = digits
+    ? digits.startsWith('593') ? digits : `593${digits.replace(/^0/, '')}`
+    : '';
   return `https://wa.me/${international}?text=${encodeURIComponent(message)}`;
 }
 
@@ -89,6 +104,19 @@ function showTrackingAlert() {
   }, 3500);
 }
 
+function updateDetectionAlertBox() {
+  const alertBox = byId('detectionAlertBox');
+  const alerts = weaponDetections.map(detection =>
+    `${detection.label}${detection.heldInHand ? ' en la mano' : ''} · ${Math.round(detection.score * 100)}%`);
+  if (activeMotionDescription) alerts.push(activeMotionDescription);
+  if (!alerts.length) {
+    alertBox.hidden = true;
+    return;
+  }
+  byId('detectionAlertText').textContent = alerts.join(' · ');
+  alertBox.hidden = false;
+}
+
 function clearTrackingAlert() {
   clearTimeout(trackingAlertTimeout);
   trackingAlertTimeout = undefined;
@@ -122,10 +150,13 @@ window.setInterval(renderSensorFreshnessAll, 1000);
 function showWhatsAppFallback(statusNode, recipients, message, notice) {
   statusNode.replaceChildren(element(
     'span',
-    notice || 'Pendiente de envío manual: abre un chat y pulsa Enviar en WhatsApp:',
+    notice || 'Mensaje preparado. Abre WhatsApp y pulsa Enviar:',
   ));
-  for (const recipient of recipients) {
-    const link = element('a', ` WhatsApp de ${recipient.name}`);
+  const links = recipients.length
+    ? recipients
+    : [{name: 'elige destinatario', whatsapp: ''}];
+  for (const recipient of links) {
+    const link = element('a', ` Abrir WhatsApp (${recipient.name})`);
     link.href = whatsappUrl(recipient.whatsapp, message);
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
@@ -144,7 +175,7 @@ function makeWhatsAppMessage(subject, address, location) {
 }
 
 function needsManualWhatsApp(delivery) {
-  return /WhatsApp(?: \([^)]*\))?: (?:requiere|no se pudo conectar|error de red|Meta rechazó|la API rechazó|versión de API inválida|configuración inválida)/i
+  return /WhatsApp(?: \([^)]*\))?: (?:pendiente de envío manual|requiere|no se pudo conectar|error de red|Twilio rechazó|la API rechazó|configuración inválida|faltan variables)/i
     .test(delivery);
 }
 
@@ -317,39 +348,17 @@ async function sendContactAlert(contact, button) {
   const statusText = byId('shareStatus');
   let location;
   let address = 'Ubicación no disponible';
-  statusText.textContent = `Obteniendo ubicación para enviar a ${contact.name}…`;
+  statusText.textContent = `Preparando mensaje para ${contact.name}…`;
   try {
     location = await position();
     address = byId('address').value.trim() || 'Ubicación no disponible';
-    const response = await fetch('/api/whatsapp/contact', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        contact_id: contact.id,
-        address,
-        lat: location.lat,
-        lon: location.lon,
-      }),
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || 'No se pudo enviar la alerta');
-    if (needsManualWhatsApp(result.delivery)) {
-      showWhatsAppFallback(statusText, [contact], makeWhatsAppMessage(
-        'Alarma de pánico activada', address, location,
-      ), `${contact.name}: ${result.delivery}. Pendiente: abre WhatsApp y confirma Enviar:`);
-    } else {
-      statusText.textContent = `${contact.name}: ${result.delivery}`;
-    }
-  } catch (error) {
-    showWhatsAppFallback(
-      statusText,
-      [contact],
-      makeWhatsAppMessage('Alerta de emergencia', address, location || {}),
-      `No se pudo confirmar el envío automático (${error.message || 'error de conexión'}). Pendiente: abre WhatsApp y confirma Enviar:`,
-    );
-  } finally {
-    button.disabled = false;
+  } catch {
+    location = {};
   }
+  showWhatsAppFallback(statusText, [contact], makeWhatsAppMessage(
+    'Alarma de pánico activada', address, location,
+  ), `Mensaje preparado para ${contact.name}. Abre WhatsApp y pulsa Enviar:`);
+  button.disabled = false;
 }
 
 async function addEmergencyContact(event) {
@@ -480,12 +489,10 @@ async function loadSession() {
         byId('alertRecipient').textContent =
           `Alertas al WhatsApp: ${formatWhatsApp(whatsappRecipient)}`;
         byId('primaryContactInfo').textContent =
-          `Contacto principal (cuenta): ${formatWhatsApp(whatsappRecipient)}. Recibe avisos antes que los contactos secundarios.`;
-        const cloudMode = session.whatsapp_mode === 'cloud_api';
-        byId('whatsappMode').dataset.mode = cloudMode ? 'cloud' : 'manual';
-        byId('whatsappMode').textContent = cloudMode
-          ? 'WhatsApp Cloud API configurada · cada envío mostrará su resultado.'
-          : 'Modo manual · abre WhatsApp y confirma Enviar.';
+          `Los mensajes se preparan para ${formatWhatsApp(whatsappRecipient)} y los contactos agregados. Debes abrir cada chat y pulsar Enviar.`;
+        byId('whatsappMode').dataset.mode = 'manual';
+        byId('whatsappMode').textContent =
+          'Envío manual: abre WhatsApp y confirma Enviar en cada chat.';
         emergencyContacts = session.contacts || [];
         renderContacts();
         updateMap();
@@ -576,16 +583,24 @@ function disableCamera() {
   userVideo.srcObject = null;
   tracks = [];
   handLandmarks = [];
-  overlayHasFrame = false;
-  overlay.parentElement.classList.remove('tracking-overlay');
+  weaponDetections = [];
+  activeMotionDescription = '';
+  updateDetectionAlertBox();
   incidentEvents = [];
   incidentActive = false;
   lastIncidentAt = -Infinity;
-  lastHandFrame = -Infinity;
-  lastHandVideo = -1;
   lastFrame = 0;
   lastVideo = -1;
+  lastWeaponFrame = -Infinity;
+  weaponFrames = 0;
+  weaponAlerted = false;
+  lastWeaponCandidates = [];
+  weaponRetryAt = 0;
+  weaponRetryDelay = 1000;
+  performanceWindowStart = undefined;
+  performanceFrameCount = 0;
   paint.clearRect(0, 0, overlay.width, overlay.height);
+  plainPaint.clearRect(0, 0, plainOverlay.width, plainOverlay.height);
   byId('placeholder').hidden = false;
   byId('camState').textContent = 'Apagada';
   byId('camState').classList.remove('is-live');
@@ -594,6 +609,8 @@ function disableCamera() {
   byId('userCameraPlaceholder').hidden = false;
   setSensorIndicator('cam', 'off', 'Apagada');
   byId('camera').textContent = 'Activar cámara';
+  byId('trackingPerformance').textContent = 'Análisis IA apagado.';
+  byId('weaponStatus').textContent = 'Detector local OWLv2 apagado.';
   byId('tracking').textContent = 'Aleja la cámara hasta encuadrar a la persona de pies a cabeza.';
 }
 
@@ -602,10 +619,15 @@ function syncOverlaySize() {
   if (overlay.width !== video.videoWidth || overlay.height !== video.videoHeight) {
     overlay.width = video.videoWidth;
     overlay.height = video.videoHeight;
-    processedFrame.width = video.videoWidth;
-    processedFrame.height = video.videoHeight;
-    overlayHasFrame = false;
-    overlay.parentElement.classList.remove('tracking-overlay');
+    const dimensions = scaledFrameDimensions(video.videoWidth, video.videoHeight);
+    processedFrame.width = dimensions.width;
+    processedFrame.height = dimensions.height;
+  }
+  if (plainVideo.videoWidth && plainVideo.videoHeight
+      && (plainOverlay.width !== plainVideo.videoWidth
+        || plainOverlay.height !== plainVideo.videoHeight)) {
+    plainOverlay.width = plainVideo.videoWidth;
+    plainOverlay.height = plainVideo.videoHeight;
   }
   overlay.parentElement.style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
 }
@@ -618,6 +640,7 @@ async function enableCamera() {
   setSensorIndicator('cam', 'pending', 'Solicitando permiso');
   const run = ++cameraRun;
   try {
+    prepareAlarmAudio();
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('MediaDevices no disponible');
     }
@@ -642,21 +665,29 @@ async function enableCamera() {
     camera.getVideoTracks()[0].addEventListener('ended', () => {
       if (run === cameraRun) disableCamera();
     });
-    video.srcObject = camera;
-    await video.play();
-    plainVideo.srcObject = camera;
-    await plainVideo.play();
-    userVideo.srcObject = camera;
-    await userVideo.play();
+    if (currentRole === 'admin') {
+      video.srcObject = camera;
+      plainVideo.srcObject = camera;
+      await Promise.all([video.play(), plainVideo.play()]);
+    } else {
+      userVideo.srcObject = camera;
+      await userVideo.play();
+    }
     if (run !== cameraRun) return;
-    syncOverlaySize();
-    video.addEventListener('resize', syncOverlaySize);
-    byId('placeholder').hidden = true;
-    byId('camState').textContent = 'En vivo';
-    byId('camState').classList.add('is-live');
+    if (currentRole === 'admin') {
+      syncOverlaySize();
+      video.addEventListener('resize', syncOverlaySize);
+      byId('placeholder').hidden = true;
+      byId('camState').textContent = 'En vivo';
+      byId('camState').classList.add('is-live');
+      byId('plainCameraPlaceholder').hidden = true;
+      byId('trackingPerformance').textContent = 'Preparando análisis IA…';
+      byId('weaponStatus').textContent =
+        'Detector local OWLv2: si no está en caché, el primer análisis descargará el modelo (~620 MB).';
+    } else {
+      byId('userCameraPlaceholder').hidden = true;
+    }
     byId('userCamState').textContent = 'En vivo';
-    byId('plainCameraPlaceholder').hidden = true;
-    byId('userCameraPlaceholder').hidden = true;
     setSensorIndicator('cam', 'active', 'En vivo');
     button.textContent = currentRole === 'admin' ? 'Apagar cámara' : 'Cámara activa';
     button.disabled = currentRole !== 'admin';
@@ -703,10 +734,15 @@ async function loadDetection(run) {
       byId('tracking').textContent = debugHands
         ? 'Diagnóstico activo: los puntos magenta muestran lo que detecta el modelo.'
         : 'Aleja la cámara para encuadrar a la persona de pies a cabeza. Seguimiento corporal azul activo (hasta 3 personas y 6 manos).';
+      byId('weaponStatus').textContent =
+        'OWLv2 busca pistolas, rifles, escopetas, cuchillos, machetes, espadas y hachas; suena la alarma si reconoce un arma.';
     }
   } catch {
     detectorPromise = undefined;
-    if (run === cameraRun) byId('tracking').textContent = 'Modelo no disponible. Revisa internet y vuelve a encender la cámara.';
+    if (run === cameraRun) {
+      byId('tracking').textContent = 'Modelo no disponible. Revisa internet y vuelve a encender la cámara.';
+      byId('weaponStatus').textContent = 'No se pudo iniciar el seguimiento para analizar objetos.';
+    }
   }
 }
 
@@ -714,6 +750,123 @@ byId('camera').onclick = () => {
   if (camera) disableCamera();
   else enableCamera();
 };
+
+async function requestWeaponDetections(run, poseTracks) {
+  weaponRequestPending = true;
+  try {
+    const image = await new Promise(resolve => {
+      processedFrame.toBlob(resolve, 'image/jpeg', 0.65);
+    });
+    if (!image) throw new Error('No se pudo preparar el cuadro JPEG.');
+    const response = await fetch('/api/detect-objects', {
+      method: 'POST',
+      headers: {'Content-Type': 'image/jpeg'},
+      body: image,
+      signal: AbortSignal.timeout(120000),
+    });
+    const responseText = await response.text();
+    let payload;
+    try {
+      payload = JSON.parse(responseText);
+    } catch {
+      throw new Error(`El servidor respondió HTTP ${response.status} sin JSON válido.`);
+    }
+    if (!response.ok) throw new Error(payload.error || `Error HTTP ${response.status}.`);
+    if (run !== cameraRun) return;
+    weaponRetryAt = 0;
+    weaponRetryDelay = 1000;
+    if (!Array.isArray(payload.detections) || payload.detections.some(detection =>
+      !detection || typeof detection.label !== 'string' || !Number.isFinite(detection.score)
+      || !detection.box
+      || !['left', 'top', 'right', 'bottom'].every(key => Number.isFinite(detection.box[key])))) {
+      throw new Error('El servidor devolvió detecciones con formato no válido.');
+    }
+    const credibleDetections = payload.detections.filter(detection => detection.score >= 0.45);
+    const nearbyWeapons = weaponsNearPerson(
+      credibleDetections,
+      poseTracks,
+      processedFrame.width,
+      processedFrame.height,
+    );
+    const nearbySet = new Set(nearbyWeapons);
+    const weaponsInHand = weaponsHeldInHand(
+      credibleDetections,
+      handLandmarks,
+      processedFrame.width,
+      processedFrame.height,
+    );
+    const inHandSet = new Set(weaponsInHand);
+    weaponDetections = credibleDetections.map(detection => ({
+      ...detection,
+      nearPerson: nearbySet.has(detection),
+      heldInHand: inHandSet.has(detection),
+    }));
+    const alertCandidates = weaponDetections;
+    const confirmedWeapons = persistentWeaponDetections(
+      lastWeaponCandidates,
+      alertCandidates,
+    );
+    lastWeaponCandidates = alertCandidates;
+    updateDetectionAlertBox();
+    if (weaponDetections.length) {
+      weaponFrames = confirmedWeapons.length ? Math.min(weaponFrames + 1, 2) : 1;
+      const description = weaponDetections.map(detection =>
+        `${detection.label}${detection.heldInHand ? ' en la mano' : detection.nearPerson ? ' cerca de una persona' : ''}`).join(', ');
+      const immediateRisk = nearbyWeapons.length > 0;
+      const alertReason = weaponDetections.some(detection => detection.heldInHand)
+        ? `Posible arma en la mano: ${description}. Verifica visualmente.`
+        : immediateRisk
+          ? `Posible riesgo: arma cerca del cuerpo de una persona (${description}). Verifica visualmente.`
+          : `Posible arma u objeto cortante detectado: ${description}. Verifica visualmente.`;
+      byId('weaponStatus').textContent = immediateRisk
+        ? `Posible riesgo inmediato: ${description}. Verifica visualmente.`
+        : `Posible arma u objeto cortante detectado: ${description}.`;
+      if (weaponAlertReady(weaponFrames)) {
+        showTrackingAlert();
+        signalAutomaticThreat(alertReason);
+        if (!weaponAlerted) {
+          weaponAlerted = true;
+          byId('weaponStatus').textContent = alertReason;
+          if (!busy && !pending && performance.now() - lastAuto > 20000) {
+            lastAuto = performance.now();
+            createAlert('posible', alertReason);
+          }
+        }
+      } else {
+        weaponAlerted = false;
+        byId('weaponStatus').textContent =
+          `Posible ${description}; verificando en otro cuadro para evitar falsas alarmas.`;
+      }
+    } else {
+      weaponFrames = 0;
+      weaponAlerted = false;
+      lastWeaponCandidates = [];
+      updateDetectionAlertBox();
+      byId('weaponStatus').textContent =
+        'Sin detección de arma en el último cuadro; no garantiza ausencia.';
+    }
+  } catch (error) {
+    if (run === cameraRun) {
+      weaponDetections = [];
+      lastWeaponCandidates = [];
+      updateDetectionAlertBox();
+      weaponFrames = 0;
+      weaponAlerted = false;
+      const delay = weaponRetryDelay;
+      weaponRetryAt = performance.now() + delay;
+      weaponRetryDelay = Math.min(delay * 2, 15000);
+      const reason = error.name === 'TimeoutError' || error.name === 'AbortError'
+        ? 'El detector OWLv2 tardó más de 120 segundos'
+        : error instanceof TypeError && error.message === 'Failed to fetch'
+          ? 'No se pudo conectar con el servidor de detección'
+          : `Falló la detección local OWLv2: ${error.message || 'error de inferencia'}`;
+      byId('weaponStatus').textContent =
+        `${reason}. Reintentando en ${Math.ceil(delay / 1000)} s.`;
+    }
+  } finally {
+    weaponRequestPending = false;
+  }
+}
 
 function disableMic() {
   microphoneRun++;
@@ -834,6 +987,17 @@ function startSpeechRecognition() {
     for (let index = event.resultIndex; index < event.results.length; index++) {
       const result = event.results[index];
       const transcript = result[0].transcript.trim().slice(0, 250);
+      if (result.isFinal && containsSelfHarmPhrase(transcript)) {
+        voiceThreats = [];
+        clearTimeout(voiceConfirmationTimeout);
+        setConfirmation('voiceConfirmation', 'confirmed', 'Voz: posible autolesión detectada.');
+        signalAutomaticThreat('Posible autolesión reconocida por voz; verifica y pide ayuda.');
+        if (!busy && !pending && performance.now() - lastVoiceThreat > 20000) {
+          lastVoiceThreat = performance.now();
+          createAlert('panico', 'Frase de posible autolesión reconocida por voz.');
+        }
+        continue;
+      }
       if (result.isFinal && containsThreatPhrase(transcript)) {
         const now = performance.now();
         voiceThreats = voiceThreats.filter(time => now - time < VOICE_THREAT_CONFIRMATION_WINDOW);
@@ -935,23 +1099,31 @@ function animate(now) {
   if (!camera || video.readyState < 2) return;
   try {
     if (currentRole === 'admin' && detector &&
-        now - lastHandFrame >= 45 && video.currentTime !== lastHandVideo) {
+        now - lastFrame >= 100 && video.currentTime !== lastVideo) {
       syncOverlaySize();
       processedPaint.drawImage(video, 0, 0, processedFrame.width, processedFrame.height);
       handLandmarks = detector.hands.detectForVideo(processedFrame, now).landmarks;
-      lastHandFrame = now;
-      lastHandVideo = video.currentTime;
-      overlayHasFrame = true;
-      overlay.parentElement.classList.add('tracking-overlay');
-    }
-    if (currentRole === 'admin' && detector &&
-        now - lastFrame >= 60 && video.currentTime !== lastVideo) {
-      const poseResult = detector.pose.detectForVideo(video, now);
+      const poseResult = detector.pose.detectForVideo(processedFrame, now);
       const poseLandmarks = poseResult.landmarks || [];
       markSensorReading('cam');
       tracks = posesToTracks(poseLandmarks, tracks, (now - lastFrame) / 1000);
       lastFrame = now;
       lastVideo = video.currentTime;
+      performanceFrameCount++;
+      if (performanceWindowStart === undefined) performanceWindowStart = now;
+      if (now - performanceWindowStart >= 1000) {
+        const analysisRate = performanceFrameCount * 1000 / (now - performanceWindowStart);
+        byId('trackingPerformance').textContent =
+          `Análisis IA: ${analysisRate.toFixed(1)} cuadros/s · ${processedFrame.width}×${processedFrame.height} px`;
+        performanceWindowStart = now;
+        performanceFrameCount = 0;
+      }
+      if (!weaponRequestPending && now >= weaponRetryAt && now - lastWeaponFrame >= 1000) {
+        lastWeaponFrame = now;
+        byId('weaponStatus').textContent =
+          'Analizando un cuadro localmente con OWLv2; el primer uso puede tardar por la descarga del modelo.';
+        void requestWeaponDetections(cameraRun, tracks);
+      }
       const trackingStatus = byId('tracking');
       const fullBodyDetected = tracks.some(track =>
         [0, 11, 12, 23, 24, 25, 26, 27, 28].every(index => track.landmarks[index]));
@@ -963,9 +1135,13 @@ function animate(now) {
       if (trackingStatus.textContent !== trackingMessage) {
         trackingStatus.textContent = trackingMessage;
       }
+      const action = classifyPossibleAction(tracks);
+      activeMotionDescription = ACTION_LABELS[action] || '';
+      updateDetectionAlertBox();
+      const alarmableAction = Boolean(action && action !== 'defensa');
       const confirmation = updateIncidentEvents(
         {events: incidentEvents, active: incidentActive, lastEvent: lastIncidentAt},
-        possibleIncident(tracks),
+        alarmableAction,
         now,
         INCIDENT_CONFIRMATION_WINDOW,
         INCIDENT_REARM_DELAY,
@@ -976,45 +1152,42 @@ function animate(now) {
       if (incidentEvents.length >= INCIDENT_CONFIRMATION_COUNT) {
         incidentEvents = [];
         showTrackingAlert();
+        if (alarmableAction) {
+          signalAutomaticThreat(`${activeMotionDescription} detectado por cámara.`);
+        }
         setConfirmation(
           'motionConfirmation',
-          'confirmed',
-          'Movimiento: 2 movimientos rápidos hacia otra persona.',
+          alarmableAction ? 'confirmed' : 'confirming',
+          `Movimiento: ${activeMotionDescription.toLocaleLowerCase()}.`,
         );
-        signalAutomaticThreat('Alarma activada automáticamente por posible agresión.');
         if (!busy && !pending && now - lastAuto > 20000) {
           lastAuto = now;
-          createAlert('posible', 'Dos movimientos rápidos hacia otra persona detectados por cámara.');
+          createAlert('posible', `${activeMotionDescription} detectado por cámara.`);
         }
-      } else if (incidentEvents.length) {
+      } else {
         setConfirmation(
           'motionConfirmation',
-          'confirming',
-          'Movimiento: 1/2 · esperando otro movimiento rápido.',
+          action ? 'confirming' : 'off',
+          action ? `Movimiento: ${activeMotionDescription.toLocaleLowerCase()}.` : 'Movimiento: sin amenaza detectada.',
         );
-      } else {
-        setConfirmation('motionConfirmation', 'off', 'Movimiento: sin amenaza confirmada.');
       }
     }
   } catch {
     detector = detectorPromise = undefined;
     tracks = [];
     handLandmarks = [];
+    activeMotionDescription = '';
+    updateDetectionAlertBox();
     incidentEvents = [];
     incidentActive = false;
     clearTrackingAlert();
-    overlayHasFrame = false;
-    overlay.parentElement.classList.remove('tracking-overlay');
     byId('tracking').textContent = 'Se interrumpió el seguimiento. Reinicia la cámara.';
+    byId('trackingPerformance').textContent = 'Análisis IA interrumpido.';
   }
-  if (overlayHasFrame) {
-    paint.clearRect(0, 0, overlay.width, overlay.height);
-    paint.drawImage(processedFrame, 0, 0, overlay.width, overlay.height);
-  } else {
-    paint.clearRect(0, 0, overlay.width, overlay.height);
-  }
+  paint.clearRect(0, 0, overlay.width, overlay.height);
   drawPose(paint, tracks);
   drawHands(paint, handLandmarks, debugHands, false);
+  plainPaint.clearRect(0, 0, plainOverlay.width, plainOverlay.height);
 }
 requestAnimationFrame(animate);
 
@@ -1325,43 +1498,22 @@ byId('location').onclick = startLocationWatch;
 byId('shareLocation').onclick = async () => {
   const button = byId('shareLocation');
   button.disabled = true;
-  byId('shareStatus').textContent = 'Obteniendo ubicación y enviando por WhatsApp…';
+  byId('shareStatus').textContent = 'Obteniendo ubicación para preparar el mensaje…';
   let location;
   let address = 'Ubicación no disponible';
   try {
     location = await position();
     address = byId('address').value.trim() || 'Ubicación no disponible';
-    const response = await fetch('/api/whatsapp/location', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        address,
-        lat: location.lat,
-        lon: location.lon,
-      }),
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || 'No se pudo enviar la ubicación');
-    if (needsManualWhatsApp(result.delivery)) {
-      showWhatsAppFallback(
-        byId('shareStatus'),
-        [{name: 'tu cuenta', whatsapp: whatsappRecipient}, ...emergencyContacts],
-        makeWhatsAppMessage('Ubicación compartida', address, location),
-        `${result.delivery}. Pendiente: abre WhatsApp y confirma Enviar:`,
-      );
-    } else {
-      byId('shareStatus').textContent = result.delivery;
-    }
-  } catch (error) {
-    showWhatsAppFallback(
-      byId('shareStatus'),
-      [{name: 'tu cuenta', whatsapp: whatsappRecipient}, ...emergencyContacts],
-      makeWhatsAppMessage('Ubicación compartida', address, location || {}),
-      `No se pudo confirmar el envío automático (${error.message || 'error de conexión'}). Pendiente: abre WhatsApp y confirma Enviar:`,
-    );
-  } finally {
-    button.disabled = false;
+  } catch {
+    location = {};
   }
+  showWhatsAppFallback(
+    byId('shareStatus'),
+    [{name: 'tu cuenta', whatsapp: whatsappRecipient}, ...emergencyContacts],
+    makeWhatsAppMessage('Ubicación compartida', address, location || {}),
+    'Mensaje de ubicación preparado. Abre cada chat y pulsa Enviar:',
+  );
+  button.disabled = false;
 };
 
 function snapshot() {
@@ -1377,22 +1529,13 @@ function snapshot() {
     ctx.drawImage(source, 0, 0, capture.width, capture.height);
     return capture.toDataURL('image/jpeg', 0.78).split(',')[1];
   }
-  if (overlayHasFrame) {
-    paint.clearRect(0, 0, overlay.width, overlay.height);
-    paint.drawImage(processedFrame, 0, 0, overlay.width, overlay.height);
-  } else {
-    paint.clearRect(0, 0, overlay.width, overlay.height);
-  }
+  paint.clearRect(0, 0, overlay.width, overlay.height);
   drawPose(paint, tracks);
   drawHands(paint, handLandmarks, debugHands, false);
   ctx.translate(capture.width, 0);
   ctx.scale(-1, 1);
-  if (overlayHasFrame) {
-    ctx.drawImage(overlay, 0, 0, capture.width, capture.height);
-  } else {
-    ctx.drawImage(video, 0, 0, capture.width, capture.height);
-    ctx.drawImage(overlay, 0, 0, capture.width, capture.height);
-  }
+  ctx.drawImage(video, 0, 0, capture.width, capture.height);
+  ctx.drawImage(overlay, 0, 0, capture.width, capture.height);
   return capture.toDataURL('image/jpeg', 0.78).split(',')[1];
 }
 
@@ -1417,7 +1560,17 @@ async function save() {
   }[pending.kind] || 'Alerta guardada';
   const summary = alertLabel +
     ' · ' + count + (count === 1 ? ' foto · ' : ' fotos · ') + delivery;
-  if (currentRole === 'user') {
+  if (currentRole === 'user' && needsManualWhatsApp(delivery)) {
+    const alertText = pending.details
+      ? `${titles[pending.kind]}: ${pending.details}`
+      : titles[pending.kind];
+    showWhatsAppFallback(
+      byId('userStatus'),
+      [],
+      makeWhatsAppMessage(alertText, pending.address, pending),
+      `${summary}. Elige el destinatario en WhatsApp y pulsa Enviar. El administrador también puede revisar las capturas en su panel.`,
+    );
+  } else if (currentRole === 'user') {
     byId('userStatus').textContent = `${summary}. El administrador puede revisar las capturas en su panel.`;
   } else if (needsManualWhatsApp(delivery)) {
     const alertText = pending.details
@@ -1427,7 +1580,7 @@ async function save() {
       status,
       [{name: 'tu cuenta', whatsapp: whatsappRecipient}, ...emergencyContacts],
       makeWhatsAppMessage(alertText, pending.address, pending),
-      `${summary}. Envío automático no confirmado. Abre un chat y pulsa Enviar para mandar el aviso manualmente:`,
+      `${summary}. Mensaje preparado: abre cada chat y pulsa Enviar manualmente:`,
     );
   } else {
     status.textContent = summary;
@@ -1644,23 +1797,41 @@ byId('contactForm').onsubmit = addEmergencyContact;
 function stopSiren() {
   if (sirenTimer) clearInterval(sirenTimer);
   sirenTimer = undefined;
-  if (sirenContext) {
-    sirenContext.close().catch(() => {});
-    sirenContext = undefined;
+  if (sirenOscillator) {
+    sirenOscillator.stop();
+    sirenOscillator.disconnect();
+    sirenOscillator = undefined;
+  }
+}
+
+function prepareAlarmAudio() {
+  try {
+    if (!sirenContext || sirenContext.state === 'closed') {
+      sirenContext = new AudioContext();
+    }
+    if (sirenContext.state !== 'running') {
+      sirenContext.resume().catch(() => {
+        byId('panicStatus').textContent =
+          'El navegador bloqueó el sonido. Pulsa “Habilitar sonido de alarma” cuando aparezca.';
+      });
+    }
+  } catch {
+    byId('panicStatus').textContent =
+      'No se pudo preparar el sonido de alarma. Comprueba que el navegador permita audio.';
   }
 }
 
 function startSiren() {
   stopSiren();
-  sirenContext = new AudioContext();
-  const oscillator = sirenContext.createOscillator();
-  const gain = sirenContext.createGain();
+  prepareAlarmAudio();
+  const context = sirenContext;
+  const oscillator = sirenOscillator = context.createOscillator();
+  const gain = context.createGain();
   oscillator.type = 'sawtooth';
   gain.gain.value = 0.12;
   oscillator.connect(gain);
-  gain.connect(sirenContext.destination);
+  gain.connect(context.destination);
   oscillator.start();
-  const context = sirenContext;
   if (context.state !== 'running') {
     context.resume().catch(() => {
       if (alarmActive && sirenContext === context) {
@@ -1674,7 +1845,7 @@ function startSiren() {
   let high = false;
   sirenTimer = setInterval(() => {
     high = !high;
-    oscillator.frequency.setTargetAtTime(high ? 900 : 500, sirenContext.currentTime, 0.08);
+    oscillator.frequency.setTargetAtTime(high ? 900 : 500, context.currentTime, 0.08);
   }, 500);
 }
 
@@ -1743,13 +1914,13 @@ byId('panic').onclick = async () => {
     }
     return;
   }
-  activateAlarm('Alarma activada. Guardando y enviando avisos…');
+  activateAlarm('Alarma activada. Guardando aviso; WhatsApp requiere confirmación manual.');
   await createAlert('panico', 'Alarma de pánico activada por el usuario');
 };
 byId('userPanic').onclick = async () => {
   const button = byId('userPanic');
   button.disabled = true;
-  activateAlarm('Alerta de pánico activada. Enviando ubicación y capturas al administrador…');
+  activateAlarm('Alerta de pánico activada. Guardando ubicación y capturas; WhatsApp requiere confirmación manual.');
   byId('userStatus').textContent =
     'Pánico activado. Preparando capturas y ubicación para el administrador…';
   try {
