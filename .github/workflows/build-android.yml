@@ -75,6 +75,8 @@ jobs:
             > "$ANDROID_HOME/tools/bin/sdkmanager"
           chmod +x "$ANDROID_HOME/tools/bin/sdkmanager"
           sed -i "/^android.api =/a android.sdk_path = $ANDROID_HOME" buildozer.spec
+          # python-for-android's default PyJNIus version is unavailable for this Android/Python target.
+          export VERSION_pyjnius=1.9.0
           yes | buildozer android debug 2>&1 | tee buildozer.log
 
       - name: Extract build diagnostics
