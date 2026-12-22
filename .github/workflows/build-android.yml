@@ -77,21 +77,17 @@ jobs:
           sed -i "/^android.api =/a android.sdk_path = $ANDROID_HOME" buildozer.spec
           # python-for-android's default PyJNIus version is unavailable for this Android/Python target.
           export VERSION_pyjnius=1.9.0
-          yes | buildozer android debug 2>&1 | tee buildozer.log
+          buildozer android debug 2>&1 | tee buildozer.log
 
       - name: Extract build diagnostics
         if: failure()
         working-directory: android-client
         run: |
           if [ -f buildozer.log ]; then
+            printf 'Last 300 build log lines; runner environment omitted.\n\n' \
+              > compiler-diagnostics.txt
             sed '/# ENVIRONMENT:/,$d' buildozer.log \
-              | grep -n -B 5 -A 3 -E 'remote_debugging\.c:|error:' \
-              > compiler-diagnostics.txt || true
-            if [ ! -s compiler-diagnostics.txt ]; then
-              sed '/# ENVIRONMENT:/,$d' buildozer.log \
-                | grep -n -B 5 -A 3 -E 'Error|failed|not found' \
-                | tail -n 100 > compiler-diagnostics.txt || true
-            fi
+              | tail -n 300 >> compiler-diagnostics.txt
           else
             printf 'Build log was not created.\n' > compiler-diagnostics.txt
           fi
