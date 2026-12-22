@@ -6,13 +6,28 @@ const source = await readFile(new URL('./tracker.js', import.meta.url), 'utf8');
 const tracker = await import(
   `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
 );
+const page = await readFile(new URL('./index.html', import.meta.url), 'utf8');
 const {
   posesToTracks, classifyPossibleAction, drawPose, updateIncidentEvents, scaledFrameDimensions,
   weaponsNearPerson, weaponAlertReady, persistentWeaponDetections, drawHands, drawObjectDetections,
+  hasSuddenMovement, containsHelpPhrase, containsInsultPhrase, updateHelpGesture,
 } = tracker;
 
 const WINDOW_MS = 1500;
 const REARM_MS = 300;
+
+test('keeps the user dashboard outside the admin-only layout', () => {
+  const layoutStart = page.indexOf('<div class="layout admin-only" id="adminLayout">');
+  const userViewStart = page.indexOf('<section id="userView"');
+  assert.notEqual(layoutStart, -1);
+  assert.notEqual(userViewStart, -1);
+  assert.ok(userViewStart > layoutStart);
+
+  const layoutMarkup = page.slice(layoutStart, userViewStart);
+  const openDivs = [...layoutMarkup.matchAll(/<div\b[^>]*>/g)].length;
+  const closedDivs = [...layoutMarkup.matchAll(/<\/div>/g)].length;
+  assert.equal(openDivs, closedDivs, 'admin layout should be closed before user dashboard');
+});
 
 test('scales analysis frames to at most 640 pixels without enlarging smaller video', () => {
   assert.deepEqual(scaledFrameDimensions(1280, 720), {width: 640, height: 360});
@@ -74,6 +89,82 @@ test('marks a weapon box that overlaps or is close to a tracked person', () => {
     [knifeCloseToBody],
   );
   assert.deepEqual(weaponsNearPerson([knifeNearBody], [], 640, 360), []);
+});
+
+test('detects sudden arm or body movement without requiring a second person', () => {
+  assert.equal(hasSuddenMovement([{motionEligible: true, speed: [2.5, 0]}]), true);
+  assert.equal(hasSuddenMovement([{motionEligible: true, speed: [2.49, 0]}]), false);
+  assert.equal(hasSuddenMovement([{motionEligible: false, speed: [3, 0]}]), false);
+
+  const pose = centerX => {
+    const landmarks = Array(17).fill(null);
+    landmarks[0] = {x: centerX, y: 0.2};
+    landmarks[11] = {x: centerX - 0.1, y: 0.4};
+    landmarks[12] = {x: centerX + 0.1, y: 0.4};
+    return landmarks;
+  };
+  const previous = posesToTracks([pose(0.45)], [], 0.1);
+  const moved = posesToTracks([pose(0.5)], previous, 0.1);
+  assert.equal(hasSuddenMovement(moved), true);
+});
+
+test('recognizes spoken help requests and common Spanish insults', () => {
+  assert.equal(containsHelpPhrase('¡Auxilio, ayúdame!'), true);
+  assert.equal(containsHelpPhrase('Llama a la policía'), true);
+  assert.equal(containsHelpPhrase('Me están arranchando el celular'), true);
+  assert.equal(containsHelpPhrase('Buenos días'), false);
+  assert.equal(containsInsultPhrase('Eres un imbécil'), true);
+  assert.equal(containsInsultPhrase('hijueputa'), true);
+  assert.equal(containsInsultPhrase('Necesito ayuda con la tarea'), false);
+});
+
+test('recognizes the open-palm, tucked-thumb, fist sequence', () => {
+  const hand = (phase, xOffset = 0) => {
+    const points = Array.from({length: 21}, () => ({x: 0.5 + xOffset, y: 0.6}));
+    points[0] = {x: 0.5 + xOffset, y: 0.9};
+    points[5] = {x: 0.35 + xOffset, y: 0.52};
+    points[9] = {x: 0.45 + xOffset, y: 0.48};
+    points[13] = {x: 0.55 + xOffset, y: 0.5};
+    points[17] = {x: 0.65 + xOffset, y: 0.55};
+    points[4] = phase === 'open'
+      ? {x: 0.12 + xOffset, y: 0.56}
+      : {x: 0.5 + xOffset, y: 0.55};
+    for (const [pip, tip, pipPoint, tipPoint] of [
+      [6, 8, [0.33, 0.38], [0.3, 0.2]],
+      [10, 12, [0.45, 0.3], [0.45, 0.1]],
+      [14, 16, [0.57, 0.35], [0.6, 0.17]],
+      [18, 20, [0.68, 0.42], [0.72, 0.27]],
+    ]) {
+      points[pip] = {x: pipPoint[0] + xOffset, y: pipPoint[1]};
+      points[tip] = phase === 'fist'
+        ? {x: 0.5 + xOffset, y: 0.64}
+        : {x: tipPoint[0] + xOffset, y: tipPoint[1]};
+    }
+    return points;
+  };
+
+  const open = updateHelpGesture({}, [hand('open')], 1000);
+  assert.equal(open.detected, false);
+  assert.equal(open.pending, true);
+  const tuckedThumb = updateHelpGesture(open.state, [hand('tucked')], 1300);
+  assert.equal(tuckedThumb.detected, false);
+  const closed = updateHelpGesture(tuckedThumb.state, [hand('fist')], 1600);
+  assert.equal(closed.detected, true);
+  assert.equal(closed.pending, false);
+
+  const isolatedFist = updateHelpGesture({}, [hand('fist')], 1600);
+  assert.equal(isolatedFist.detected, false);
+  const skippedThumb = updateHelpGesture(open.state, [hand('fist')], 1600);
+  assert.equal(skippedThumb.detected, false);
+  const unrelatedHand = updateHelpGesture(open.state, [hand('fist', 0.4)], 1600);
+  assert.equal(unrelatedHand.detected, false);
+  const expired = updateHelpGesture(open.state, [hand('fist')], 5000);
+  assert.equal(expired.detected, false);
+  const heldOpen = updateHelpGesture(open.state, [hand('open')], 5000);
+  assert.equal(heldOpen.pending, false);
+  assert.equal(updateHelpGesture(heldOpen.state, [hand('open')], 5100).pending, false);
+  assert.equal(updateHelpGesture({}, undefined, 6000).detected, false);
+  assert.doesNotThrow(() => updateHelpGesture({}, [Array(21)], 7000));
 });
 
 test('requires two separate high-confidence frames before a weapon alarm', () => {

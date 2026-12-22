@@ -12,14 +12,14 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from dotenv import load_dotenv
 from weapon_detector import WeaponDetectorUnavailable, detect_weapon_objects
@@ -27,7 +27,13 @@ from weapon_detector import WeaponDetectorUnavailable, detect_weapon_objects
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 DB = Path(os.environ.get("ALARMA_DB", ROOT / "datos" / "alertas.sqlite3"))
-PORT = int(os.environ.get("PORT", os.environ.get("ALARMA_PORT", 8000)))
+if "PORT" in os.environ:
+    USER_PORT = int(os.environ["PORT"])
+    ADMIN_PORT = USER_PORT
+else:
+    USER_PORT = int(os.environ.get("ALARMA_USER_PORT", os.environ.get("ALARMA_PORT", 8000)))
+    ADMIN_PORT = int(os.environ.get("ALARMA_ADMIN_PORT", USER_PORT + 1))
+PORT = USER_PORT
 HOST = os.environ.get(
     "ALARMA_HOST", "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
 )
@@ -43,6 +49,8 @@ SESSION_IDENTITIES = {}
 SESSIONS_LOCK = threading.Lock()
 GEOCODE_LOCK = threading.Lock()
 LAST_GEOCODE_REQUEST = 0.0
+LIVE_SHARES = {}
+LIVE_SHARES_LOCK = threading.Lock()
 
 
 def initialize():
@@ -74,6 +82,14 @@ def initialize():
             password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
             created TEXT NOT NULL
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY, thread_email TEXT NOT NULL,
+            sender_email TEXT NOT NULL, recipient_email TEXT NOT NULL,
+            body TEXT NOT NULL, created TEXT NOT NULL,
+            is_read INTEGER NOT NULL DEFAULT 0
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS messages_thread_created "
+                   "ON messages(thread_email,created)")
         account = db.execute("SELECT whatsapp FROM users WHERE id=1").fetchone()
         if account:
             try:
@@ -172,6 +188,23 @@ def deliver(kind, address, lat, lon, details, email, whatsapp):
     return " · ".join(results)
 
 
+def deliver_user_alert(alert_id, address, lat, lon, details, email, whatsapp):
+    subject = "Alerta de pánico de usuario"
+    maps = f"https://www.google.com/maps?q={lat},{lon}" if lat is not None else ""
+    results = [
+        deliver_email(
+            subject, address, maps, email,
+            f"{details}\nRevisa capturas en el panel de administración.",
+        ),
+        deliver_whatsapp(subject, address, maps, whatsapp, details),
+    ]
+    with closing(sqlite3.connect(DB)) as db, db:
+        db.execute(
+            "UPDATE alerts SET delivery=? WHERE id=?",
+            (" · ".join(results), alert_id),
+        )
+
+
 def deliver_location(address, lat, lon, primary_whatsapp):
     maps = f"https://www.google.com/maps?q={lat},{lon}" if lat is not None else ""
     results = []
@@ -240,7 +273,7 @@ class Handler(BaseHTTPRequestHandler):
     def session_token(self):
         cookie = SimpleCookie()
         cookie.load(self.headers.get("Cookie", ""))
-        morsel = cookie.get("alarma_session")
+        morsel = cookie.get(self.session_cookie_name())
         token = morsel.value if morsel else ""
         with SESSIONS_LOCK:
             expiry = SESSIONS.get(token)
@@ -250,12 +283,33 @@ class Handler(BaseHTTPRequestHandler):
             SESSION_IDENTITIES.pop(token, None)
         return None
 
+    def session_cookie_name(self):
+        role = self.expected_role()
+        return f"alarma_session_{role}" if role else "alarma_session"
+
     def session_identity(self):
         token = self.session_token()
         if not token:
             return None
         with SESSIONS_LOCK:
-            return SESSION_IDENTITIES.get(token)
+            identity = SESSION_IDENTITIES.get(token)
+        expected_role = self.expected_role()
+        if identity and expected_role and identity["role"] != expected_role:
+            return None
+        return identity
+
+    def expected_role(self):
+        if USER_PORT == ADMIN_PORT:
+            return None
+        server = getattr(self, "server", None)
+        if server is None:
+            return None
+        port = server.server_address[1]
+        if port == USER_PORT:
+            return "user"
+        if port == ADMIN_PORT:
+            return "admin"
+        return None
 
     def create_session(self, identity):
         token = secrets.token_urlsafe(32)
@@ -268,13 +322,18 @@ class Handler(BaseHTTPRequestHandler):
             or self.headers.get("Origin") == ALLOWED_ORIGIN
         ) else ""
         return {
-            "Set-Cookie": f"alarma_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}{secure}"
+            "Set-Cookie": (
+                f"{self.session_cookie_name()}={token}; HttpOnly; SameSite=Strict; "
+                f"Path=/; Max-Age={SESSION_TTL}{secure}"
+            )
         }
 
     def guard(self):
         host = self.headers.get("Host")
         origin = self.headers.get("Origin")
-        local_hosts = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
+        server = getattr(self, "server", None)
+        port = server.server_address[1] if server is not None else PORT
+        local_hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
         if host in local_hosts:
             if origin in (None, "", f"http://{host}", ALLOWED_ORIGIN):
                 return True
@@ -304,6 +363,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/session":
             identity = self.session_identity()
+            expected_role = self.expected_role()
+            account_exists = has_account()
             authenticated = False
             account = None
             contacts = []
@@ -338,8 +399,10 @@ class Handler(BaseHTTPRequestHandler):
                         authenticated = False
             self.reply(200, {
                 "authenticated": authenticated, 
-                "setup_required": not has_account(),
+                "setup_required": not account_exists and expected_role != "user",
                 "setup_key_required": bool(ALLOWED_ORIGIN),
+                "required_role": expected_role,
+                "user_signup_available": expected_role == "user" and account_exists,
                 "role": identity["role"] if identity is not None else None,
                 "account": account,
                 "contacts": contacts,
@@ -359,6 +422,125 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 ]
             self.reply(200, users)
+            return
+        if path == "/api/notifications":
+            identity = self.session_identity()
+            if identity is None or identity["role"] != "admin":
+                self.reply(403, {"error": "Solo el administrador puede consultar notificaciones"})
+                return
+            with closing(sqlite3.connect(DB)) as db:
+                db.row_factory = sqlite3.Row
+                admin = db.execute("SELECT email FROM users WHERE id=1").fetchone()
+                if not admin:
+                    self.reply(401, {"error": "No hay una cuenta administradora"})
+                    return
+                alerts = [
+                    dict(row) for row in db.execute("""
+                        SELECT id,created,owner_email,details,address,lat,lon
+                        FROM alerts WHERE kind='panico' AND owner_email<>?
+                        ORDER BY created DESC LIMIT 20
+                    """, (admin["email"],))
+                ]
+                messages = [
+                    dict(row) for row in db.execute("""
+                        SELECT id,thread_email,sender_email,body,created
+                        FROM messages WHERE recipient_email=? AND is_read=0
+                        ORDER BY created DESC LIMIT 20
+                    """, (admin["email"],))
+                ]
+            self.reply(200, {"alerts": alerts, "messages": messages})
+            return
+        if path == "/api/chat/threads":
+            identity = self.session_identity()
+            if identity is None or identity["role"] != "admin":
+                self.reply(403, {"error": "Solo el administrador puede consultar conversaciones"})
+                return
+            with closing(sqlite3.connect(DB)) as db:
+                rows = db.execute("""
+                    SELECT u.email,u.name,
+                        (SELECT m.id FROM messages m WHERE m.thread_email=u.email
+                         ORDER BY m.created DESC LIMIT 1) last_message_id,
+                        (SELECT m.body FROM messages m WHERE m.thread_email=u.email
+                         ORDER BY m.created DESC LIMIT 1) last_message,
+                        (SELECT m.created FROM messages m WHERE m.thread_email=u.email
+                         ORDER BY m.created DESC LIMIT 1) updated,
+                        (SELECT COUNT(*) FROM messages m WHERE m.thread_email=u.email
+                         AND m.recipient_email=? AND m.is_read=0) unread_count
+                    FROM app_users u
+                    ORDER BY COALESCE(
+                        (SELECT m.created FROM messages m WHERE m.thread_email=u.email
+                         ORDER BY m.created DESC LIMIT 1), u.created
+                    ) DESC
+                """, (identity["email"],)).fetchall()
+            self.reply(200, [
+                {"email": row[0], "name": row[1], "last_message_id": row[2],
+                 "last_message": row[3], "updated": row[4], "unread_count": row[5]}
+                for row in rows
+            ])
+            return
+        if path == "/api/chat/messages":
+            identity = self.session_identity()
+            if identity is None:
+                self.reply(401, {"error": "Inicia sesión para consultar mensajes"})
+                return
+            requested_user = parse_qs(urlsplit(self.path).query).get("user", [""])[0].strip().lower()
+            if identity["role"] == "admin":
+                thread_email = requested_user
+                if not thread_email:
+                    self.reply(400, {"error": "Selecciona una cuenta de usuario"})
+                    return
+                with closing(sqlite3.connect(DB)) as db:
+                    exists = db.execute(
+                        "SELECT 1 FROM app_users WHERE email=?", (thread_email,)
+                    ).fetchone()
+            else:
+                thread_email = identity["email"]
+                exists = True
+            if not exists:
+                self.reply(404, {"error": "Conversación no encontrada"})
+                return
+            with closing(sqlite3.connect(DB)) as db, db:
+                db.execute(
+                    "UPDATE messages SET is_read=1 WHERE thread_email=? AND recipient_email=? AND is_read=0",
+                    (thread_email, identity["email"]),
+                )
+                rows = db.execute("""
+                    SELECT id,sender_email,body,created FROM (
+                        SELECT id,sender_email,body,created FROM messages
+                        WHERE thread_email=? ORDER BY created DESC LIMIT 200
+                    ) ORDER BY created ASC
+                """, (thread_email,)).fetchall()
+            self.reply(200, [
+                {"id": row[0], "sender_email": row[1], "body": row[2], "created": row[3]}
+                for row in rows
+            ])
+            return
+        if path == "/api/live-feed":
+            identity = self.session_identity()
+            if identity is None or identity["role"] != "admin":
+                self.reply(403, {"error": "Solo el administrador puede ver transmisiones activas"})
+                return
+            now = time.time()
+            with LIVE_SHARES_LOCK:
+                for email, share in list(LIVE_SHARES.items()):
+                    if now - share["updated"] > 12:
+                        LIVE_SHARES.pop(email, None)
+                shares = [
+                    {"alert_id": share["alert_id"], "email": email,
+                     "updated": share["updated"], "jpeg": base64.b64encode(share["jpeg"]).decode("ascii")
+                     if share.get("jpeg") else None}
+                    for email, share in LIVE_SHARES.items()
+                ]
+            if shares:
+                with closing(sqlite3.connect(DB)) as db:
+                    users = {
+                        row[0]: row[1] for row in db.execute(
+                            "SELECT email,name FROM app_users"
+                        )
+                    }
+                for share in shares:
+                    share["name"] = users.get(share["email"], share["email"])
+            self.reply(200, shares)
             return
         if path != "/api/alertas" and not path.startswith("/api/foto/"):
             self.reply(404, {"error": "Recurso no encontrado"})
@@ -404,12 +586,130 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlsplit(self.path).path
         identity = self.session_identity()
-        if path == "/api/detect-objects":
+        if path == "/api/chat/messages":
             if identity is None:
-                self.reply(401, {"error": "Inicia sesión para usar la detección local"})
+                self.reply(401, {"error": "Inicia sesión para enviar mensajes"})
                 return
             if identity["role"] != "admin":
-                self.reply(403, {"error": "La detección local está disponible solo para el administrador"})
+                self.reply(403, {
+                    "error": "Las alertas se envían automáticamente; este chat es para respuestas del administrador"
+                })
+                return
+            try:
+                payload = self.read_payload()
+                body = payload["body"].strip()
+                if not isinstance(body, str) or not body or len(body) > 2000:
+                    raise ValueError()
+                thread_email = payload["user"].strip().lower()
+                with closing(sqlite3.connect(DB)) as db:
+                    recipient = db.execute(
+                        "SELECT email FROM app_users WHERE email=?", (thread_email,)
+                    ).fetchone()
+                if not recipient:
+                    self.reply(404, {"error": "Cuenta de usuario no encontrada"})
+                    return
+                recipient_email = recipient[0]
+            except (ValueError, TypeError, AttributeError, KeyError, json.JSONDecodeError):
+                self.reply(400, {"error": "Mensaje inválido; usa hasta 2000 caracteres"})
+                return
+            created = datetime.now(timezone.utc).isoformat()
+            minute_ago = datetime.fromtimestamp(
+                time.time() - 60, timezone.utc
+            ).isoformat()
+            with closing(sqlite3.connect(DB)) as db, db:
+                sent_recently = db.execute(
+                    "SELECT COUNT(*) FROM messages WHERE sender_email=? AND created>=?",
+                    (identity["email"], minute_ago),
+                ).fetchone()[0]
+                if sent_recently >= 30:
+                    self.reply(429, {"error": "Límite de mensajes alcanzado; espera un minuto"})
+                    return
+                message_id = secrets.token_hex(16)
+                db.execute("""
+                    INSERT INTO messages
+                    (id,thread_email,sender_email,recipient_email,body,created,is_read)
+                    VALUES (?,?,?,?,?,?,0)
+                """, (message_id, thread_email, identity["email"], recipient_email, body, created))
+            self.reply(201, {
+                "id": message_id, "sender_email": identity["email"],
+                "body": body, "created": created,
+            })
+            return
+        if path == "/api/live-share":
+            if identity is None or identity["role"] != "user":
+                self.reply(403, {"error": "Solo una cuenta de usuario puede iniciar la cámara de ayuda"})
+                return
+            try:
+                payload = self.read_payload()
+                alert_id = payload["alert_id"]
+                if (not isinstance(alert_id, str) or len(alert_id) != 36
+                        or any(char not in "0123456789abcdef-" for char in alert_id)):
+                    raise ValueError()
+            except (ValueError, TypeError, AttributeError, KeyError, json.JSONDecodeError):
+                self.reply(400, {"error": "Alerta de ayuda inválida"})
+                return
+            alert_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+            with closing(sqlite3.connect(DB)) as db:
+                owns_alert = db.execute("""
+                    SELECT 1 FROM alerts
+                    WHERE id=? AND owner_email=? AND kind='panico' AND created>=?
+                """, (alert_id, identity["email"], alert_cutoff)).fetchone()
+            if not owns_alert:
+                self.reply(403, {"error": "La cámara solo se comparte durante una alerta propia de ayuda"})
+                return
+            with LIVE_SHARES_LOCK:
+                LIVE_SHARES[identity["email"]] = {
+                    "alert_id": alert_id, "updated": time.time(), "jpeg": None,
+                }
+            self.reply(201, {"active": True})
+            return
+        if path == "/api/live-frame":
+            if identity is None or identity["role"] != "user":
+                self.reply(403, {"error": "Solo una cuenta de usuario puede enviar cuadros"})
+                return
+            alert_id = parse_qs(urlsplit(self.path).query).get("alert_id", [""])[0]
+            if (len(alert_id) != 36
+                    or any(char not in "0123456789abcdef-" for char in alert_id)):
+                self.reply(400, {"error": "Alerta de ayuda inválida"})
+                return
+            try:
+                jpeg = self.read_image_payload(500_000)
+                if not jpeg.startswith(b"\xff\xd8\xff") or not jpeg.endswith(b"\xff\xd9"):
+                    raise ValueError("La imagen JPEG está incompleta.")
+            except ValueError as error:
+                self.reply(400, {"error": str(error)})
+                return
+            with closing(sqlite3.connect(DB)) as db:
+                active_alert = db.execute("""
+                    SELECT 1 FROM alerts
+                    WHERE id=? AND owner_email=? AND kind='panico'
+                """, (alert_id, identity["email"])).fetchone()
+            if not active_alert:
+                with LIVE_SHARES_LOCK:
+                    share = LIVE_SHARES.get(identity["email"])
+                    if share and share["alert_id"] == alert_id:
+                        LIVE_SHARES.pop(identity["email"], None)
+                self.reply(409, {"error": "La alerta de ayuda ya no está disponible"})
+                return
+            with LIVE_SHARES_LOCK:
+                share = LIVE_SHARES.get(identity["email"])
+                active = share and share["alert_id"] == alert_id
+                too_fast = bool(active and share.get("jpeg")
+                                and time.time() - share["updated"] < 0.2)
+                if active and not too_fast:
+                    share["jpeg"] = jpeg
+                    share["updated"] = time.time()
+            if not active:
+                self.reply(409, {"error": "La transmisión de ayuda ya no está activa"})
+                return
+            if too_fast:
+                self.reply(429, {"error": "La transmisión está limitada a cinco cuadros por segundo"})
+                return
+            self.reply(200, {"received": True})
+            return
+        if path == "/api/detect-objects":
+            if identity is None:
+                self.reply(401, {"error": "Inicia sesión para usar la detección de objetos"})
                 return
             try:
                 image = self.read_image_payload()
@@ -422,17 +722,59 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(503, {"error": str(error)})
                 return
             except ImportError as error:
-                self.log_error("Falta una dependencia para la inferencia local de OWLv2: %s", error)
+                self.log_error("Falta una dependencia para la inferencia de OWLv2: %s", error)
                 self.reply(
                     503,
                     {"error": "Falta una dependencia binaria para OWLv2. Inicia la app con Python 3.13 e instala requirements.txt."},
                 )
                 return
             except (OSError, RuntimeError, ValueError) as error:
-                self.log_error("Falló la inferencia local de OWLv2: %s", error)
-                self.reply(500, {"error": f"Falló la inferencia local de OWLv2: {error}"})
+                self.log_error("Falló la inferencia de OWLv2: %s", error)
+                self.reply(500, {"error": f"Falló la inferencia de OWLv2: {error}"})
                 return
             self.reply(200, {"detections": detections})
+            return
+        if path == "/api/register-user":
+            if self.expected_role() != "user":
+                self.reply(403, {"error": "El registro de usuarios solo está disponible en su acceso"})
+                return
+            if not has_account():
+                self.reply(503, {"error": "El administrador aún no ha configurado la aplicación"})
+                return
+            try:
+                payload = self.read_payload()
+                name = payload["name"].strip()
+                email = payload["email"].strip().lower()
+                password = payload["password"]
+                if (not name or len(name) > 80
+                        or len(email) > 254
+                        or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)
+                        or not isinstance(password, str) or not 8 <= len(password) <= 128):
+                    raise ValueError()
+            except (ValueError, TypeError, AttributeError, KeyError, json.JSONDecodeError):
+                self.reply(400, {
+                    "error": "Revisa nombre, correo y contraseña (8 caracteres mínimo)"
+                })
+                return
+            salt = secrets.token_bytes(16)
+            user_id = secrets.token_hex(16)
+            try:
+                with closing(sqlite3.connect(DB)) as db, db:
+                    db.execute(
+                        "INSERT INTO app_users (id,name,email,password_salt,password_hash,created) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (user_id, name, email, salt.hex(),
+                         password_digest(password, salt).hex(),
+                         datetime.now(timezone.utc).isoformat()),
+                    )
+            except sqlite3.IntegrityError:
+                self.reply(409, {"error": "Ya existe una cuenta con ese correo"})
+                return
+            self.reply(201, {
+                "authenticated": True, "name": name, "email": email,
+            }, headers=self.create_session({
+                "role": "user", "id": user_id, "email": email,
+            }))
             return
         if path == "/api/users":
             if identity is None or identity["role"] != "admin":
@@ -584,6 +926,9 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if path == "/api/register":
+            if self.expected_role() == "user":
+                self.reply(403, {"error": "La cuenta administradora solo se configura en su puerto local"})
+                return
             if has_account():
                 self.reply(409, {"error": "La cuenta ya está creada; inicia sesión"})
                 return
@@ -652,19 +997,31 @@ class Handler(BaseHTTPRequestHandler):
                 ):
                     self.reply(401, {"error": "Correo o contraseña incorrectos"})
                     return
+                expected_role = self.expected_role()
+                if expected_role and identity["role"] != expected_role:
+                    role_name = "usuario" if expected_role == "user" else "administrador"
+                    self.reply(403, {"error": f"Este acceso es exclusivo para cuentas de {role_name}"})
+                    return
             except (ValueError, TypeError, AttributeError, KeyError, json.JSONDecodeError):
                 self.reply(400, {"error": "Datos de inicio de sesión inválidos"})
                 return
             self.reply(200, {"authenticated": True}, headers=self.create_session(identity))
             return
         if path == "/api/logout":
+            identity = self.session_identity()
+            if identity and identity["role"] == "user":
+                with LIVE_SHARES_LOCK:
+                    LIVE_SHARES.pop(identity["email"], None)
             token = self.session_token()
             if token:
                 with SESSIONS_LOCK:
                     SESSIONS.pop(token, None)
                     SESSION_IDENTITIES.pop(token, None)
             self.reply(200, {"authenticated": False}, headers={
-                "Set-Cookie": "alarma_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                "Set-Cookie": (
+                    f"{self.session_cookie_name()}=; HttpOnly; SameSite=Strict; "
+                    "Path=/; Max-Age=0"
+                )
             })
             return
         if path != "/api/alertas":
@@ -722,20 +1079,28 @@ class Handler(BaseHTTPRequestHandler):
                     db.executemany("INSERT INTO photos VALUES (?,?,?)",
                                    [(alert_id, index, photo) for index, photo in enumerate(photos)])
             if created:
+                notification_args = None
                 if identity["role"] == "admin":
                     status = deliver(kind, address, lat, lon, details, account[0], account[1])
                 else:
-                    subject = "Alerta de pánico de usuario"
-                    maps = f"https://www.google.com/maps?q={lat},{lon}" if lat is not None else ""
                     dashboard = ALLOWED_ORIGIN or os.environ.get("RENDER_EXTERNAL_URL", "")
-                    alert_details = f"{identity['email']}: pánico. Revisa capturas en {dashboard or 'el panel de administración'}"
-                    results = [
-                        deliver_email(subject, address, maps, account[0], alert_details),
-                        deliver_whatsapp(subject, address, maps, account[1], alert_details),
-                    ]
-                    status = " · ".join(results)
+                    alert_details = (
+                        f"{identity['email']}: {details or 'pánico activado'}. "
+                        f"Revisa capturas y cámara en vivo en "
+                        f"{dashboard or 'el panel de administración'}."
+                    )
+                    notification_args = (
+                        alert_id, address, lat, lon, alert_details, account[0], account[1]
+                    )
+                    status = "Correo: envío en proceso · WhatsApp: pendiente de envío manual"
                 with db:
                     db.execute("UPDATE alerts SET delivery=? WHERE id=?", (status, alert_id))
+                if notification_args:
+                    threading.Thread(
+                        target=deliver_user_alert,
+                        args=notification_args,
+                        daemon=True,
+                    ).start()
             else:
                 status = db.execute("SELECT delivery FROM alerts WHERE id=?", (alert_id,)).fetchone()[0]
         self.reply(201 if created else 200, {"delivery": status})
@@ -779,6 +1144,14 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(401, {"error": "Inicia sesión para eliminar evidencias"})
             return
         path = urlsplit(self.path).path
+        if path == "/api/live-share":
+            if identity["role"] != "user":
+                self.reply(403, {"error": "Solo la cuenta que comparte puede detener la cámara"})
+                return
+            with LIVE_SHARES_LOCK:
+                LIVE_SHARES.pop(identity["email"], None)
+            self.reply(200, {"active": False})
+            return
         contact_match = re.fullmatch(r"/api/emergency-contacts/([0-9a-f]{32})", path)
         if contact_match:
             if identity["role"] != "admin":
@@ -833,13 +1206,40 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "Recurso no encontrado"})
 
 
+def cleanup_inactive_live_shares():
+    while True:
+        time.sleep(1)
+        now = time.time()
+        with LIVE_SHARES_LOCK:
+            for email, share in list(LIVE_SHARES.items()):
+                if now - share["updated"] > 12:
+                    LIVE_SHARES.pop(email, None)
+
+
 if __name__ == "__main__":
     initialize()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"Alerta IA ejecutandose en http://{HOST}:{PORT}")
+    threading.Thread(target=cleanup_inactive_live_shares, daemon=True).start()
+    servers = []
     try:
-        server.serve_forever()
+        for port in dict.fromkeys((USER_PORT, ADMIN_PORT)):
+            servers.append(ThreadingHTTPServer((HOST, port), Handler))
+    except OSError:
+        for server in servers:
+            server.server_close()
+        raise
+    user_server = servers[0]
+    admin_server = servers[1] if len(servers) > 1 else None
+    print(f"Acceso de usuario en http://{HOST}:{USER_PORT}")
+    if admin_server:
+        print(f"Acceso de administrador en http://{HOST}:{ADMIN_PORT}")
+    try:
+        if admin_server:
+            threading.Thread(target=admin_server.serve_forever, daemon=True).start()
+        user_server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        if admin_server:
+            admin_server.shutdown()
+            admin_server.server_close()
+        user_server.server_close()

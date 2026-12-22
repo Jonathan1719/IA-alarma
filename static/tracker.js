@@ -31,6 +31,18 @@ const selfHarmPhrases = [
   /\b(?:quiero suicidarme|me quiero suicidar|me voy a suicidar)\b/,
   /\b(?:quiero quitarme la vida|me quiero quitar la vida|me voy a quitar la vida)\b/,
 ];
+const helpPhrases = [
+  /\b(?:ayuda|ayudame|auxilio|socorro|help(?: me)?|necesito que me ayuden)\b/,
+  /\bllama(?:n)? a (?:la )?(?:policia|911)\b/,
+  /\bme estan (?:atacando|haciendo dano|robando|siguiendo)\b/,
+  /\bme (?:estan )?(?:arranchando|arrebatando|robando) (?:el|mi) (?:celular|telefono)\b/,
+  /\bme (?:estan quitando|quitan) (?:el|mi) (?:celular|telefono)\b/,
+];
+const insultPhrases = [
+  /\b(?:idiota|estupido|imbecil|inutil|basura|pendej[oa]|cabron|malparid[oa]|maricon|marica|culero|mierda)\b/,
+  /\b(?:hijo|hija) de (?:puta|perra)\b/,
+  /\bhijueputa\b/,
+];
 
 async function createTracker(files, PoseLandmarker, HandLandmarker, delegate) {
   const pose = await PoseLandmarker.createFromOptions(files, {
@@ -112,6 +124,9 @@ export function posesToTracks(poses, previous, elapsed) {
       return Math.hypot(wrist.x - old.x - center.x + prior.center.x,
                         wrist.y - old.y - center.y + prior.center.y) / scale / elapsed;
     });
+    const bodySpeed = prior && elapsed >= 0.04 && elapsed <= 0.5
+      ? distance(center, prior.center) / scale / elapsed
+      : 0;
     const velocity = wrists.map((wrist, index) => {
       const old = prior?.wrists[index];
       if (!old || !wrist || elapsed < 0.04 || elapsed > 0.5) return {x: 0, y: 0};
@@ -121,7 +136,7 @@ export function posesToTracks(poses, previous, elapsed) {
       };
     });
     return [{
-      center, wrists, elbows, arms, landmarks, speed, velocity, scale, motionEligible,
+      center, wrists, elbows, arms, landmarks, speed, velocity, bodySpeed, scale, motionEligible,
       box: {
         left: clamp(bounds.left - 0.045),
         top: clamp(bounds.top - 0.045),
@@ -197,6 +212,12 @@ export function classifyPossibleAction(tracks) {
     }
   }
   return null;
+}
+
+export function hasSuddenMovement(tracks) {
+  return tracks.some(track => track.motionEligible &&
+    (track.bodySpeed >= 2.5 ||
+      track.speed?.some(speed => Number.isFinite(speed) && speed >= 2.5)));
 }
 
 export function weaponsNearPerson(detections, tracks, sourceWidth, sourceHeight) {
@@ -277,8 +298,7 @@ export function persistentWeaponDetections(previous, current, minimumScore = 0.4
 }
 
 export function containsThreatPhrase(transcript) {
-  const text = transcript.toLocaleLowerCase('es-EC').normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+  const text = normalizeTranscript(transcript);
   if (/\b(?:no|nunca|jamas)\b.{0,24}\b(?:te voy a|te (?:mato|golpeo|pego))\b/.test(text)) {
     return false;
   }
@@ -286,12 +306,135 @@ export function containsThreatPhrase(transcript) {
 }
 
 export function containsSelfHarmPhrase(transcript) {
-  const text = transcript.toLocaleLowerCase('es-EC').normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+  const text = normalizeTranscript(transcript);
   if (/\b(?:no|nunca|jamas)\s+(?:me (?:estoy )?haciendo dano|quiero hacerme dano|me quiero hacer dano|me voy a cortar|quiero cortarme|me quiero cortar|quiero suicidarme|me quiero suicidar|me voy a suicidar|quiero quitarme la vida|me quiero quitar la vida|me voy a quitar la vida)\b/.test(text)) {
     return false;
   }
   return selfHarmPhrases.some(pattern => pattern.test(text));
+}
+
+function normalizeTranscript(transcript) {
+  return transcript.toLocaleLowerCase('es-EC').normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+export function containsHelpPhrase(transcript) {
+  const text = normalizeTranscript(transcript);
+  return helpPhrases.some(pattern => pattern.test(text));
+}
+
+export function containsInsultPhrase(transcript) {
+  const text = normalizeTranscript(transcript);
+  return insultPhrases.some(pattern => pattern.test(text));
+}
+
+function isOpenHelpHand(hand) {
+  if (!Array.isArray(hand) || hand.length < 21) return false;
+  const wrist = hand[0];
+  if (![0, 4, 5, 9, 17].every(index =>
+    hand[index] && Number.isFinite(hand[index].x) && Number.isFinite(hand[index].y))) {
+    return false;
+  }
+  const palmWidth = distance(hand[5], hand[17]);
+  if (!wrist || !Number.isFinite(palmWidth) || palmWidth <= 0) return false;
+  const extendedFingers = [[6, 8], [10, 12], [14, 16], [18, 20]]
+    .filter(([pip, tip]) =>
+      hand[pip] && hand[tip] &&
+      distance(hand[tip], wrist) > distance(hand[pip], wrist) * 1.12).length;
+  return extendedFingers >= 3 && distance(hand[4], hand[5]) > palmWidth * 0.6;
+}
+
+function isClosedHelpHand(hand) {
+  if (!Array.isArray(hand) || hand.length < 21) return false;
+  const wrist = hand[0];
+  if (![0, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20].every(index =>
+    hand[index] && Number.isFinite(hand[index].x) && Number.isFinite(hand[index].y))) {
+    return false;
+  }
+  const palmWidth = distance(hand[5], hand[17]);
+  if (!wrist || !Number.isFinite(palmWidth) || palmWidth <= 0) return false;
+  const fingersFolded = [[6, 8], [10, 12], [14, 16], [18, 20]]
+    .every(([pip, tip]) =>
+      hand[pip] && hand[tip] &&
+      distance(hand[tip], wrist) < distance(hand[pip], wrist) * 1.1);
+  const palmCenter = [5, 9, 13, 17].reduce((center, index) => ({
+    x: center.x + hand[index].x / 4,
+    y: center.y + hand[index].y / 4,
+  }), {x: 0, y: 0});
+  return fingersFolded && distance(hand[4], palmCenter) < palmWidth * 0.85;
+}
+
+function isThumbTuckedHelpHand(hand) {
+  if (!Array.isArray(hand) || hand.length < 21) return false;
+  if (![0, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20].every(index =>
+    hand[index] && Number.isFinite(hand[index].x) && Number.isFinite(hand[index].y))) {
+    return false;
+  }
+  const palmWidth = distance(hand[5], hand[17]);
+  if (!Number.isFinite(palmWidth) || palmWidth <= 0) return false;
+  const extendedFingers = [[6, 8], [10, 12], [14, 16], [18, 20]]
+    .filter(([pip, tip]) =>
+      distance(hand[tip], hand[0]) > distance(hand[pip], hand[0]) * 1.12).length;
+  const palmCenter = [5, 9, 13, 17].reduce((center, index) => ({
+    x: center.x + hand[index].x / 4,
+    y: center.y + hand[index].y / 4,
+  }), {x: 0, y: 0});
+  return extendedFingers >= 3 && distance(hand[4], palmCenter) < palmWidth * 0.85;
+}
+
+function helpHandCenter(hand) {
+  return {x: (hand[0].x + hand[9].x) / 2, y: (hand[0].y + hand[9].y) / 2};
+}
+
+export function updateHelpGesture(state, hands, now) {
+  const landmarks = Array.isArray(hands) ? hands : [];
+  let openAt = state?.openAt;
+  let thumbTuckedAt = state?.thumbTuckedAt;
+  let center = state?.center;
+  let openHandPresent = Boolean(state?.openHandPresent);
+  if (openAt !== undefined && now - openAt > 3000) {
+    openAt = undefined;
+    thumbTuckedAt = undefined;
+    center = undefined;
+  }
+  const openHand = landmarks.find(isOpenHelpHand);
+  if (openHand) {
+    thumbTuckedAt = undefined;
+    if (openAt === undefined && !openHandPresent) {
+      openAt = now;
+      center = helpHandCenter(openHand);
+    }
+    openHandPresent = true;
+  } else {
+    openHandPresent = false;
+  }
+  const thumbTuckedHand = landmarks.find(isThumbTuckedHelpHand);
+  if (thumbTuckedHand && openAt !== undefined && thumbTuckedAt === undefined
+      && now - openAt <= 3000
+      && center && distance(center, helpHandCenter(thumbTuckedHand)) <= 0.25) {
+    thumbTuckedAt = now;
+  }
+  const closedHand = landmarks.find(isClosedHelpHand);
+  const sameHand = closedHand && openAt !== undefined && thumbTuckedAt !== undefined
+    && now - thumbTuckedAt <= 3000 && now - openAt <= 3000
+    && center && distance(center, helpHandCenter(closedHand)) <= 0.25;
+  if (sameHand) {
+    return {
+      state: {
+        openAt: undefined,
+        thumbTuckedAt: undefined,
+        center: undefined,
+        openHandPresent: false,
+      },
+      pending: false,
+      detected: true,
+    };
+  }
+  return {
+    state: {openAt, thumbTuckedAt, center, openHandPresent},
+    pending: openAt !== undefined,
+    detected: false,
+  };
 }
 
 const handConnections = [

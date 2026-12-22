@@ -1,8 +1,9 @@
 import {
   loadTracker, posesToTracks, classifyPossibleAction, containsThreatPhrase, containsSelfHarmPhrase,
+  containsHelpPhrase, containsInsultPhrase, updateHelpGesture,
   scaledFrameDimensions, weaponsNearPerson, weaponsHeldInHand, persistentWeaponDetections,
-  weaponAlertReady, drawPose, drawHands, updateIncidentEvents,
-} from './tracker.js?v=owlv2-local-7';
+  weaponAlertReady, drawPose, drawHands, updateIncidentEvents, hasSuddenMovement,
+} from './tracker.js?v=help-signals-10';
 
 const byId = id => document.getElementById(id);
 const video = byId('video');
@@ -20,6 +21,9 @@ const titles = {posible: 'Posible agresión', amenaza: 'Amenaza verbal', panico:
 const authForm = byId('authForm');
 let setupRequired = false;
 let registrationKeyRequired = false;
+let requiredRole;
+let userSignupAvailable = false;
+let userRegistrationMode = false;
 let currentRole;
 let currentEmail;
 let whatsappRecipient;
@@ -40,11 +44,21 @@ const sensorReadings = {cam: undefined, gps: undefined, audio: undefined};
 let lastReverseGeocodeAt = 0, lastReverseGeocodeLocation, reverseGeocodeSucceeded = false;
 let reverseGeocodeInFlight = false;
 let speechRecognition, speechEnabled = false, lastVoiceThreat = -Infinity, voiceThreats = [];
+let lastHelpAt = -Infinity, helpGestureState = {};
+let adminSignalsTimer, adminLiveTimer, chatPollingTimer;
+let adminLiveBusy = false;
+let liveShareAlertId, liveShareRun = 0, liveShareTimer, liveFrameBusy = false;
+let selectedChatEmail = '', chatMessagesSignature = '';
+let adminNotificationsPrimed = false;
+const seenAlertNotifications = new Set();
+const seenMessageNotifications = new Set();
+const liveFeedCards = new Map();
 let emergencyContacts = [];
 let editingContactId;
 let adminRefreshTimer;
 let sirenContext, sirenOscillator, sirenTimer, automaticAlarmTimeout, voiceConfirmationTimeout;
 let alarmActive = false, alarmMode;
+let antiSnatchEnabled = false;
 const AUTOMATIC_ALARM_CLEAR_DELAY = 2500;
 const INCIDENT_CONFIRMATION_WINDOW = 1500;
 const INCIDENT_REARM_DELAY = 300;
@@ -92,6 +106,42 @@ function setConfirmation(id, state, message) {
   const indicator = byId(id);
   indicator.dataset.state = state;
   indicator.textContent = message;
+}
+
+function speechButton() {
+  return byId(currentRole === 'admin' ? 'speech' : 'userSpeech');
+}
+
+function setSpeechStatus(message) {
+  byId(currentRole === 'admin' ? 'speechStatus' : 'userSpeechStatus').textContent = message;
+}
+
+function setVoiceConfirmation(state, message) {
+  if (currentRole === 'admin') {
+    setConfirmation('voiceConfirmation', state, message);
+    return;
+  }
+  const confirmation = byId('userVoiceConfirmation');
+  confirmation.dataset.state = state;
+  confirmation.textContent = message;
+}
+
+function setCameraAnalysisStatus(message) {
+  byId(currentRole === 'admin' ? 'tracking' : 'userDetectionStatus').textContent = message;
+}
+
+function setWeaponStatus(message) {
+  byId(currentRole === 'admin' ? 'weaponStatus' : 'userWeaponStatus').textContent = message;
+}
+
+function setAntiSnatchMode(enabled) {
+  antiSnatchEnabled = enabled;
+  const button = byId('userAntiSnatch');
+  button.textContent = enabled ? 'Desactivar modo antirrobo' : 'Activar modo antirrobo';
+  button.setAttribute('aria-pressed', String(enabled));
+  byId('userSnatchStatus').textContent = enabled
+    ? 'Modo antirrobo activo: alarma inmediata ante movimiento brusco de brazo/cuerpo o acción agresiva probable.'
+    : 'Modo antirrobo apagado.';
 }
 
 function showTrackingAlert() {
@@ -426,25 +476,49 @@ async function deleteEmergencyContact(contact) {
     byId('contactStatus').textContent = error.message || 'No se pudo eliminar el contacto.';
   }
 }
-function showAuthMode(setup, requireRegistrationKey = false) {
+function showAuthMode(setup, requireRegistrationKey = false, role = requiredRole) {
   setupRequired = setup;
   registrationKeyRequired = setup && requireRegistrationKey;
+  const canRegisterUser = role === 'user' && userSignupAvailable && !setup;
+  const creatingUser = canRegisterUser && userRegistrationMode;
   byId('authView').hidden = false;
   byId('appView').hidden = true;
   byId('logout').hidden = true;
   byId('alertRecipient').hidden = true;
-  byId('authTitle').textContent = setup ? 'Crear cuenta' : 'Iniciar sesión';
+  byId('authTitle').textContent = setup
+    ? 'Crear cuenta administradora'
+    : creatingUser
+      ? 'Crear cuenta de usuario'
+    : role === 'admin'
+      ? 'Acceso de administrador'
+      : role === 'user'
+        ? 'Acceso de usuario'
+        : 'Iniciar sesión';
   byId('authHelp').textContent = setup
     ? registrationKeyRequired
       ? 'Ingresa el código de configuración inicial junto con tus datos para crear la primera cuenta.'
       : 'Registra tu correo, una contraseña y el WhatsApp que recibirá las alertas. Usa preferentemente el formato internacional +593 9XX XXX XXX.'
-    : 'Accede para activar el monitoreo y las alertas.';
+    : creatingUser
+      ? 'Tu cuenta se activará al registrarte. El administrador podrá ver tu nombre y correo, pero nunca tu contraseña.'
+    : role === 'user'
+      ? userSignupAvailable
+        ? 'Inicia sesión con tu cuenta o crea una nueva para activar tu monitoreo.'
+        : 'El administrador debe configurar la aplicación antes de crear cuentas de usuario.'
+      : role === 'admin'
+        ? 'Inicia sesión para abrir el panel de administración.'
+        : 'Accede para activar el monitoreo y las alertas.';
+  byId('userNameField').hidden = !creatingUser;
+  byId('authName').required = creatingUser;
   byId('whatsappField').hidden = !setup;
   byId('authWhatsapp').required = setup;
   byId('registrationKeyField').hidden = !registrationKeyRequired;
   byId('authRegistrationKey').required = registrationKeyRequired;
-  byId('authPassword').autocomplete = setup ? 'new-password' : 'current-password';
-  byId('authSubmit').textContent = setup ? 'Crear cuenta' : 'Iniciar sesión';
+  byId('authPassword').autocomplete = setup || creatingUser ? 'new-password' : 'current-password';
+  byId('authSubmit').textContent = setup || creatingUser ? 'Crear cuenta' : 'Iniciar sesión';
+  byId('authModeToggle').hidden = !canRegisterUser;
+  byId('authModeToggle').textContent = userRegistrationMode
+    ? 'Ya tengo cuenta · Iniciar sesión'
+    : 'Crear cuenta de usuario';
 }
 
 async function loadSession() {
@@ -458,6 +532,8 @@ async function loadSession() {
     });
     if (!response.ok) throw new Error(`El servidor respondió HTTP ${response.status}`);
     const session = await response.json();
+    requiredRole = session.required_role;
+    userSignupAvailable = session.user_signup_available === true;
     if (session.authenticated) {
       currentRole = session.role;
       currentEmail = session.account.email;
@@ -476,8 +552,8 @@ async function loadSession() {
         ? 'Panel de administración'
         : 'Mi seguridad';
       byId('dashboardIntro').textContent = isAdmin
-        ? 'Seguimiento en esta cámara y alertas recibidas de usuarios.'
-        : 'Tu cámara y ubicación se muestran en este dispositivo. El administrador recibe las capturas y ubicación al pedir ayuda.';
+        ? 'Seguimiento local, alertas, cámaras compartidas por SOS y mensajes directos de usuarios.'
+        : 'Tu cámara y ubicación se muestran aquí. Al pedir ayuda, el administrador recibe la alerta y puede ver la cámara mientras compartes; también puedes escribirle por el chat.';
       byId('alertRecipient').hidden = !isAdmin;
       byId('mic').hidden = !isAdmin;
       byId('speech').hidden = !isAdmin;
@@ -496,26 +572,38 @@ async function loadSession() {
         emergencyContacts = session.contacts || [];
         renderContacts();
         updateMap();
+        startAdminRealtime();
+        void refresh();
         await Promise.all([startSensors(), loadUsers()]);
         clearInterval(adminRefreshTimer);
         adminRefreshTimer = setInterval(() => {
-          if (currentRole === 'admin' && !busy) refresh();
+          if (currentRole === 'admin' && !busy) {
+            void refresh();
+            void loadUsers();
+          }
         }, 15000);
       } else {
         clearInterval(adminRefreshTimer);
         emergencyContacts = [];
+        setAntiSnatchMode(true);
+        prepareAlarmAudio();
+        startUserChatPolling();
         await enableCamera();
+        startSpeechRecognition();
         updateMap();
       }
     } else {
       currentRole = undefined;
       currentEmail = undefined;
+      userRegistrationMode = false;
       delete document.body.dataset.role;
-      showAuthMode(session.setup_required, session.setup_key_required);
+      showAuthMode(session.setup_required, session.setup_key_required, requiredRole);
     }
   } catch (error) {
     currentRole = undefined;
     currentEmail = undefined;
+    userSignupAvailable = false;
+    userRegistrationMode = false;
     delete document.body.dataset.role;
     showAuthMode(false);
     byId('authStatus').textContent =
@@ -524,11 +612,18 @@ async function loadSession() {
   }
 }
 
+byId('authModeToggle').onclick = () => {
+  userRegistrationMode = !userRegistrationMode;
+  byId('authStatus').textContent = '';
+  showAuthMode(setupRequired, registrationKeyRequired, requiredRole);
+};
+
 authForm.onsubmit = async event => {
   event.preventDefault();
   const submit = byId('authSubmit');
   submit.disabled = true;
   byId('authStatus').textContent = '';
+  const creatingUser = requiredRole === 'user' && userRegistrationMode && userSignupAvailable;
   const payload = {
     email: byId('authEmail').value,
     password: byId('authPassword').value,
@@ -540,8 +635,14 @@ authForm.onsubmit = async event => {
       payload.registration_key = byId('authRegistrationKey').value;
     }
   }
+  if (creatingUser) payload.name = byId('authName').value;
   try {
-    const response = await fetch(setupRequired ? '/api/register' : '/api/login', {
+    const endpoint = setupRequired
+      ? '/api/register'
+      : creatingUser
+        ? '/api/register-user'
+        : '/api/login';
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
@@ -559,9 +660,14 @@ authForm.onsubmit = async event => {
 
 byId('logout').onclick = async () => {
   clearInterval(adminRefreshTimer);
+  clearInterval(adminSignalsTimer);
+  clearInterval(adminLiveTimer);
+  clearInterval(chatPollingTimer);
+  if (liveShareAlertId) void stopLiveSharing(false);
   currentRole = undefined;
   delete document.body.dataset.role;
   sensorsRun++;
+  setAntiSnatchMode(false);
   disableCamera();
   disableMic();
   stopSpeechRecognition();
@@ -575,6 +681,10 @@ function disableCamera() {
   cameraRun++;
   clearTrackingAlert();
   video.removeEventListener('resize', syncOverlaySize);
+  if (currentRole === 'user') {
+    setAntiSnatchMode(false);
+    byId('userSnatchStatus').textContent = 'Modo antirrobo apagado: cámara detenida.';
+  }
   camera?.getTracks().forEach(track => track.stop());
   stopLocationWatch();
   camera = undefined;
@@ -583,6 +693,7 @@ function disableCamera() {
   userVideo.srcObject = null;
   tracks = [];
   handLandmarks = [];
+  helpGestureState = {};
   weaponDetections = [];
   activeMotionDescription = '';
   updateDetectionAlertBox();
@@ -610,26 +721,33 @@ function disableCamera() {
   setSensorIndicator('cam', 'off', 'Apagada');
   byId('camera').textContent = 'Activar cámara';
   byId('trackingPerformance').textContent = 'Análisis IA apagado.';
-  byId('weaponStatus').textContent = 'Detector local OWLv2 apagado.';
-  byId('tracking').textContent = 'Aleja la cámara hasta encuadrar a la persona de pies a cabeza.';
+  setWeaponStatus('Detector de objetos apagado.');
+  setCameraAnalysisStatus('Análisis IA apagado.');
 }
 
-function syncOverlaySize() {
-  if (!video.videoWidth || !video.videoHeight) return;
-  if (overlay.width !== video.videoWidth || overlay.height !== video.videoHeight) {
-    overlay.width = video.videoWidth;
-    overlay.height = video.videoHeight;
-    const dimensions = scaledFrameDimensions(video.videoWidth, video.videoHeight);
+function syncOverlaySize(source = video) {
+  if (!source || typeof source.videoWidth !== 'number') source = video;
+  if (!source.videoWidth || !source.videoHeight) return;
+  const dimensions = scaledFrameDimensions(source.videoWidth, source.videoHeight);
+  if (processedFrame.width !== dimensions.width || processedFrame.height !== dimensions.height) {
     processedFrame.width = dimensions.width;
     processedFrame.height = dimensions.height;
   }
-  if (plainVideo.videoWidth && plainVideo.videoHeight
-      && (plainOverlay.width !== plainVideo.videoWidth
-        || plainOverlay.height !== plainVideo.videoHeight)) {
-    plainOverlay.width = plainVideo.videoWidth;
-    plainOverlay.height = plainVideo.videoHeight;
+  if (source === video) {
+    if (overlay.width !== video.videoWidth || overlay.height !== video.videoHeight) {
+      overlay.width = video.videoWidth;
+      overlay.height = video.videoHeight;
+    }
+    if (plainVideo.videoWidth && plainVideo.videoHeight
+        && (plainOverlay.width !== plainVideo.videoWidth
+          || plainOverlay.height !== plainVideo.videoHeight)) {
+      plainOverlay.width = plainVideo.videoWidth;
+      plainOverlay.height = plainVideo.videoHeight;
+    }
+    overlay.parentElement.style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
+  } else {
+    userVideo.parentElement.style.aspectRatio = `${userVideo.videoWidth} / ${userVideo.videoHeight}`;
   }
-  overlay.parentElement.style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
 }
 
 async function enableCamera() {
@@ -685,7 +803,13 @@ async function enableCamera() {
       byId('weaponStatus').textContent =
         'Detector local OWLv2: si no está en caché, el primer análisis descargará el modelo (~620 MB).';
     } else {
+      syncOverlaySize(userVideo);
       byId('userCameraPlaceholder').hidden = true;
+      byId('userDetectionStatus').textContent =
+        'Cargando seguimiento corporal y detector de armas…';
+      setWeaponStatus(
+        'OWLv2 busca pistolas, rifles, escopetas, cuchillos, machetes, espadas y hachas. La primera ejecución puede descargar ~620 MB en el servidor.',
+      );
     }
     byId('userCamState').textContent = 'En vivo';
     setSensorIndicator('cam', 'active', 'En vivo');
@@ -693,12 +817,11 @@ async function enableCamera() {
     button.disabled = currentRole !== 'admin';
     startLocationWatch();
     if (currentRole === 'admin') {
-      byId('tracking').textContent = 'Cargando seguimiento de cuerpo completo y manos…';
-      loadDetection(run);
-    } else {
+      setCameraAnalysisStatus('Cargando seguimiento de cuerpo completo y manos…');
       byId('userLocationStatus').textContent =
         'Cámara en vivo en este dispositivo. Permite la ubicación para compartirla al pedir ayuda.';
     }
+    loadDetection(run);
   } catch (error) {
     if (run !== cameraRun) return;
     disableCamera();
@@ -714,7 +837,7 @@ async function enableCamera() {
         : error?.name === 'NotReadableError'
           ? 'La cámara está ocupada por otra aplicación. Ciérrala y vuelve a intentarlo.'
           : 'No se pudo abrir la cámara. Usa localhost, Chrome/Edge y revisa el permiso.';
-    byId('tracking').textContent = message;
+    setCameraAnalysisStatus(message);
     byId('userLocationStatus').textContent = message;
     return;
   } finally {
@@ -731,17 +854,22 @@ async function loadDetection(run) {
     ]);
     detector = await detectorPromise;
     if (run === cameraRun) {
-      byId('tracking').textContent = debugHands
+      setCameraAnalysisStatus(currentRole === 'admin' && debugHands
         ? 'Diagnóstico activo: los puntos magenta muestran lo que detecta el modelo.'
-        : 'Aleja la cámara para encuadrar a la persona de pies a cabeza. Seguimiento corporal azul activo (hasta 3 personas y 6 manos).';
-      byId('weaponStatus').textContent =
-        'OWLv2 busca pistolas, rifles, escopetas, cuchillos, machetes, espadas y hachas; suena la alarma si reconoce un arma.';
+        : currentRole === 'admin'
+          ? 'Aleja la cámara para encuadrar a la persona de pies a cabeza. Seguimiento corporal azul activo (hasta 3 personas y 6 manos).'
+          : 'Seguimiento corporal activo (hasta 3 personas y 6 manos). La vista sigue siendo normal.');
+      setWeaponStatus(
+        'OWLv2 busca pistolas, rifles, escopetas, cuchillos, machetes, espadas y hachas. La primera ejecución puede descargar ~620 MB en el servidor.',
+      );
     }
   } catch {
     detectorPromise = undefined;
     if (run === cameraRun) {
-      byId('tracking').textContent = 'Modelo no disponible. Revisa internet y vuelve a encender la cámara.';
-      byId('weaponStatus').textContent = 'No se pudo iniciar el seguimiento para analizar objetos.';
+      setCameraAnalysisStatus(
+        'Modelo no disponible. Revisa internet y vuelve a encender la cámara.',
+      );
+      setWeaponStatus('No se pudo iniciar el seguimiento para analizar objetos.');
     }
   }
 }
@@ -771,7 +899,14 @@ async function requestWeaponDetections(run, poseTracks) {
     } catch {
       throw new Error(`El servidor respondió HTTP ${response.status} sin JSON válido.`);
     }
-    if (!response.ok) throw new Error(payload.error || `Error HTTP ${response.status}.`);
+    if (!response.ok) {
+      if (response.status === 403 && /solo para el administrador/i.test(payload.error || '')) {
+        throw new Error(
+          'El servidor sigue ejecutando una versión anterior. Reinicia app.py y recarga esta página.',
+        );
+      }
+      throw new Error(payload.error || `Error HTTP ${response.status}.`);
+    }
     if (run !== cameraRun) return;
     weaponRetryAt = 0;
     weaponRetryDelay = 1000;
@@ -818,32 +953,32 @@ async function requestWeaponDetections(run, poseTracks) {
         : immediateRisk
           ? `Posible riesgo: arma cerca del cuerpo de una persona (${description}). Verifica visualmente.`
           : `Posible arma u objeto cortante detectado: ${description}. Verifica visualmente.`;
-      byId('weaponStatus').textContent = immediateRisk
+      setWeaponStatus(immediateRisk
         ? `Posible riesgo inmediato: ${description}. Verifica visualmente.`
-        : `Posible arma u objeto cortante detectado: ${description}.`;
+        : `Posible arma u objeto cortante detectado: ${description}.`);
       if (weaponAlertReady(weaponFrames)) {
         showTrackingAlert();
         signalAutomaticThreat(alertReason);
         if (!weaponAlerted) {
           weaponAlerted = true;
-          byId('weaponStatus').textContent = alertReason;
+          setWeaponStatus(alertReason);
           if (!busy && !pending && performance.now() - lastAuto > 20000) {
             lastAuto = performance.now();
-            createAlert('posible', alertReason);
+            createAlert(currentRole === 'admin' ? 'posible' : 'panico', alertReason);
           }
         }
       } else {
         weaponAlerted = false;
-        byId('weaponStatus').textContent =
-          `Posible ${description}; verificando en otro cuadro para evitar falsas alarmas.`;
+        setWeaponStatus(
+          `Posible ${description}; verificando en otro cuadro para evitar falsas alarmas.`,
+        );
       }
     } else {
       weaponFrames = 0;
       weaponAlerted = false;
       lastWeaponCandidates = [];
       updateDetectionAlertBox();
-      byId('weaponStatus').textContent =
-        'Sin detección de arma en el último cuadro; no garantiza ausencia.';
+      setWeaponStatus('Sin detección de arma en el último cuadro; no garantiza ausencia.');
     }
   } catch (error) {
     if (run === cameraRun) {
@@ -853,15 +988,17 @@ async function requestWeaponDetections(run, poseTracks) {
       weaponFrames = 0;
       weaponAlerted = false;
       const delay = weaponRetryDelay;
-      weaponRetryAt = performance.now() + delay;
-      weaponRetryDelay = Math.min(delay * 2, 15000);
+      const outdatedServer = error.message.includes('versión anterior');
+      weaponRetryAt = outdatedServer ? Infinity : performance.now() + delay;
+      if (!outdatedServer) weaponRetryDelay = Math.min(delay * 2, 15000);
       const reason = error.name === 'TimeoutError' || error.name === 'AbortError'
         ? 'El detector OWLv2 tardó más de 120 segundos'
         : error instanceof TypeError && error.message === 'Failed to fetch'
           ? 'No se pudo conectar con el servidor de detección'
-          : `Falló la detección local OWLv2: ${error.message || 'error de inferencia'}`;
-      byId('weaponStatus').textContent =
-        `${reason}. Reintentando en ${Math.ceil(delay / 1000)} s.`;
+          : `Falló la detección OWLv2: ${error.message || 'error de inferencia'}`;
+      setWeaponStatus(outdatedServer
+        ? reason
+        : `${reason}. Reintentando en ${Math.ceil(delay / 1000)} s.`);
     }
   } finally {
     weaponRequestPending = false;
@@ -943,7 +1080,7 @@ function stopSpeechRecognition() {
   clearTimeout(voiceConfirmationTimeout);
   voiceConfirmationTimeout = undefined;
   voiceThreats = [];
-  setConfirmation('voiceConfirmation', 'off', 'Voz: sin amenaza confirmada.');
+  setVoiceConfirmation('off', 'Voz: sin amenaza confirmada.');
   if (speechRecognition) {
     try {
       speechRecognition.stop();
@@ -952,8 +1089,9 @@ function stopSpeechRecognition() {
     }
   }
   speechRecognition = undefined;
-  const button = byId('speech');
+  const button = speechButton();
   if (button) button.textContent = 'Activar detección de amenazas por voz';
+  if (currentRole === 'user') setSpeechStatus('Reconocimiento de voz detenido.');
   setSensorIndicator(
     'audio',
     microphone ? 'active' : 'off',
@@ -961,10 +1099,27 @@ function stopSpeechRecognition() {
   );
 }
 
+function registerHelpRequest(source, details, silent = false) {
+  const now = performance.now();
+  if (now - lastHelpAt < 20000) return;
+  lastHelpAt = now;
+  voiceThreats = [];
+  clearTimeout(voiceConfirmationTimeout);
+  setVoiceConfirmation('confirmed', `Ayuda detectada por ${source}.`);
+  if (currentRole === 'user') {
+    byId('userHandSignalStatus').textContent = source === 'gesto'
+      ? 'Señal reconocida. Aviso silencioso enviado al administrador.'
+      : 'Solicitud de ayuda reconocida por voz.';
+  }
+  if (!silent) signalAutomaticThreat(`Solicitud de ayuda reconocida por ${source}.`);
+  if (!busy && !pending) createAlert('panico', details);
+}
+
 function startSpeechRecognition() {
+  if (speechEnabled) return;
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!Recognition) {
-    byId('speechStatus').textContent = 'Este navegador no ofrece reconocimiento de voz en español.';
+    setSpeechStatus('Este navegador no ofrece reconocimiento de voz en español.');
     setSensorIndicator('audio', microphone ? 'warning' : 'error', 'Voz no disponible');
     return;
   }
@@ -975,10 +1130,11 @@ function startSpeechRecognition() {
   recognition.continuous = true;
   recognition.interimResults = false;
   recognition.maxAlternatives = 1;
-  byId('speech').textContent = 'Detener detección de amenazas';
-  byId('speechStatus').textContent = 'Solicitando permiso para reconocer voz…';
+  const button = speechButton();
+  if (button) button.textContent = 'Detener detección de voz';
+  setSpeechStatus('Solicitando permiso para reconocer voz…');
   recognition.onstart = () => {
-    byId('speechStatus').textContent = 'Escuchando amenazas habladas. No se guardan grabaciones.';
+    setSpeechStatus('Escuchando amenazas y solicitudes de ayuda. No se guardan grabaciones.');
     setSensorIndicator('audio', 'active', 'Escuchando');
     markSensorReading('audio');
   };
@@ -990,11 +1146,30 @@ function startSpeechRecognition() {
       if (result.isFinal && containsSelfHarmPhrase(transcript)) {
         voiceThreats = [];
         clearTimeout(voiceConfirmationTimeout);
-        setConfirmation('voiceConfirmation', 'confirmed', 'Voz: posible autolesión detectada.');
+        setVoiceConfirmation('confirmed', 'Voz: posible autolesión detectada.');
         signalAutomaticThreat('Posible autolesión reconocida por voz; verifica y pide ayuda.');
         if (!busy && !pending && performance.now() - lastVoiceThreat > 20000) {
           lastVoiceThreat = performance.now();
           createAlert('panico', 'Frase de posible autolesión reconocida por voz.');
+        }
+        continue;
+      }
+      if (result.isFinal && containsHelpPhrase(transcript)) {
+        registerHelpRequest('voz', `Solicitud de ayuda reconocida por voz: ${transcript}`);
+        continue;
+      }
+      if (result.isFinal && containsInsultPhrase(transcript)) {
+        const now = performance.now();
+        voiceThreats = [];
+        clearTimeout(voiceConfirmationTimeout);
+        setVoiceConfirmation('confirmed', 'Voz: posible insulto detectado.');
+        signalAutomaticThreat('Posible insulto detectado por reconocimiento de voz; verifica la situación.');
+        if (!busy && !pending && now - lastVoiceThreat > 20000) {
+          lastVoiceThreat = now;
+          createAlert(
+            currentRole === 'admin' ? 'amenaza' : 'panico',
+            `Posible insulto detectado por voz: ${transcript}`,
+          );
         }
         continue;
       }
@@ -1004,28 +1179,28 @@ function startSpeechRecognition() {
         voiceThreats.push(now);
         clearTimeout(voiceConfirmationTimeout);
         if (voiceThreats.length < VOICE_THREAT_CONFIRMATION_COUNT) {
-          setConfirmation('voiceConfirmation', 'confirming', 'Voz: 1/2 · esperando confirmación.');
+          setVoiceConfirmation('confirming', 'Voz: 1/2 · esperando confirmación.');
           voiceConfirmationTimeout = setTimeout(() => {
             voiceThreats = [];
-            setConfirmation('voiceConfirmation', 'off', 'Voz: sin amenaza confirmada.');
+            setVoiceConfirmation('off', 'Voz: sin amenaza confirmada.');
           }, VOICE_THREAT_CONFIRMATION_WINDOW);
           continue;
         }
         voiceThreats = [];
-        setConfirmation('voiceConfirmation', 'confirmed', 'Voz: amenaza confirmada.');
+        setVoiceConfirmation('confirmed', 'Voz: amenaza confirmada.');
         signalAutomaticThreat('Alarma activada automáticamente por amenaza verbal detectada.');
         if (!busy && !pending && now - lastVoiceThreat > 20000) {
           lastVoiceThreat = now;
-          createAlert('amenaza', transcript);
+          createAlert(currentRole === 'admin' ? 'amenaza' : 'panico', transcript);
         }
       }
     }
   };
   recognition.onerror = event => {
     const fatal = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'];
-    byId('speechStatus').textContent = event.error === 'not-allowed' || event.error === 'service-not-allowed'
+    setSpeechStatus(event.error === 'not-allowed' || event.error === 'service-not-allowed'
       ? 'Permiso de micrófono denegado. Permítelo en el navegador y vuelve a activar la detección.'
-      : `Reconocimiento de voz: ${event.error}.`;
+      : `Reconocimiento de voz: ${event.error}.`);
     setSensorIndicator(
       'audio',
       event.error === 'not-allowed' || event.error === 'service-not-allowed' ? 'denied' : 'warning',
@@ -1035,7 +1210,7 @@ function startSpeechRecognition() {
     );
     if (fatal.includes(event.error)) {
       speechEnabled = false;
-      byId('speech').textContent = 'Activar detección de amenazas por voz';
+      if (button) button.textContent = 'Activar detección de voz';
     }
   };
   recognition.onend = () => {
@@ -1048,8 +1223,8 @@ function startSpeechRecognition() {
         if (error.name === 'InvalidStateError') return;
         speechEnabled = false;
         speechRecognition = undefined;
-        byId('speech').textContent = 'Activar detección de amenazas por voz';
-        byId('speechStatus').textContent = 'No se pudo reiniciar el reconocimiento. Vuelve a activarlo.';
+        if (button) button.textContent = 'Activar detección de voz';
+        setSpeechStatus('No se pudo reiniciar el reconocimiento. Vuelve a activarlo.');
         setSensorIndicator('audio', microphone ? 'warning' : 'error', 'Reconocimiento detenido');
       }
     }, 750);
@@ -1059,21 +1234,22 @@ function startSpeechRecognition() {
   } catch {
     speechEnabled = false;
     speechRecognition = undefined;
-    byId('speech').textContent = 'Activar detección de amenazas por voz';
-    byId('speechStatus').textContent =
-      'No se pudo iniciar automáticamente. Pulsa Activar detección de amenazas por voz para reintentar.';
+    if (button) button.textContent = 'Activar detección de voz';
+    setSpeechStatus('No se pudo iniciar automáticamente. Pulsa Activar detección de voz para reintentar.');
     setSensorIndicator('audio', microphone ? 'warning' : 'error', 'No se pudo iniciar');
   }
 }
 
-byId('speech').onclick = () => {
+function toggleSpeechRecognition() {
   if (speechEnabled) {
     stopSpeechRecognition();
-    byId('speechStatus').textContent = 'Reconocimiento de voz detenido.';
   } else {
     startSpeechRecognition();
   }
-};
+}
+
+byId('speech').onclick = toggleSpeechRecognition;
+byId('userSpeech').onclick = toggleSpeechRecognition;
 
 byId('mic').onclick = () => {
   if (microphone) {
@@ -1096,35 +1272,49 @@ function startSensors() {
 
 function animate(now) {
   requestAnimationFrame(animate);
-  if (!camera || video.readyState < 2) return;
+  const source = currentRole === 'admin' ? video : userVideo;
+  if (!camera || source.readyState < 2) return;
   try {
-    if (currentRole === 'admin' && detector &&
-        now - lastFrame >= 100 && video.currentTime !== lastVideo) {
-      syncOverlaySize();
-      processedPaint.drawImage(video, 0, 0, processedFrame.width, processedFrame.height);
+    if (detector && now - lastFrame >= 100 && source.currentTime !== lastVideo) {
+      syncOverlaySize(source);
+      processedPaint.drawImage(source, 0, 0, processedFrame.width, processedFrame.height);
       handLandmarks = detector.hands.detectForVideo(processedFrame, now).landmarks;
+      const helpGesture = updateHelpGesture(helpGestureState, handLandmarks, now);
+      helpGestureState = helpGesture.state;
+      if (helpGesture.detected) {
+        registerHelpRequest(
+          'gesto',
+          'Señal manual de ayuda reconocida: palma abierta, pulgar recogido y puño cerrado.',
+          currentRole === 'user',
+        );
+      }
       const poseResult = detector.pose.detectForVideo(processedFrame, now);
       const poseLandmarks = poseResult.landmarks || [];
       markSensorReading('cam');
       tracks = posesToTracks(poseLandmarks, tracks, (now - lastFrame) / 1000);
       lastFrame = now;
-      lastVideo = video.currentTime;
+      lastVideo = source.currentTime;
       performanceFrameCount++;
       if (performanceWindowStart === undefined) performanceWindowStart = now;
       if (now - performanceWindowStart >= 1000) {
         const analysisRate = performanceFrameCount * 1000 / (now - performanceWindowStart);
-        byId('trackingPerformance').textContent =
-          `Análisis IA: ${analysisRate.toFixed(1)} cuadros/s · ${processedFrame.width}×${processedFrame.height} px`;
+        if (currentRole === 'admin') {
+          byId('trackingPerformance').textContent =
+            `Análisis IA: ${analysisRate.toFixed(1)} cuadros/s · ${processedFrame.width}×${processedFrame.height} px`;
+        } else {
+          byId('userDetectionStatus').textContent =
+            `Seguimiento activo: ${analysisRate.toFixed(1)} cuadros/s.`;
+        }
         performanceWindowStart = now;
         performanceFrameCount = 0;
       }
       if (!weaponRequestPending && now >= weaponRetryAt && now - lastWeaponFrame >= 1000) {
         lastWeaponFrame = now;
-        byId('weaponStatus').textContent =
-          'Analizando un cuadro localmente con OWLv2; el primer uso puede tardar por la descarga del modelo.';
+        setWeaponStatus(
+          'Analizando un cuadro con OWLv2; el primer uso puede tardar por la descarga del modelo.',
+        );
         void requestWeaponDetections(cameraRun, tracks);
       }
-      const trackingStatus = byId('tracking');
       const fullBodyDetected = tracks.some(track =>
         [0, 11, 12, 23, 24, 25, 26, 27, 28].every(index => track.landmarks[index]));
       const trackingMessage = !tracks.length
@@ -1132,62 +1322,91 @@ function animate(now) {
         : fullBodyDetected
           ? 'Cuerpo completo detectado: esqueleto azul activo.'
           : 'Pose parcial detectada. Aleja la cámara y encuadra cabeza, torso y piernas.';
-      if (trackingStatus.textContent !== trackingMessage) {
-        trackingStatus.textContent = trackingMessage;
+      if (currentRole === 'admin') {
+        const trackingStatus = byId('tracking');
+        if (trackingStatus.textContent !== trackingMessage) {
+          trackingStatus.textContent = trackingMessage;
+        }
       }
       const action = classifyPossibleAction(tracks);
       activeMotionDescription = ACTION_LABELS[action] || '';
       updateDetectionAlertBox();
-      const alarmableAction = Boolean(action && action !== 'defensa');
-      const confirmation = updateIncidentEvents(
-        {events: incidentEvents, active: incidentActive, lastEvent: lastIncidentAt},
-        alarmableAction,
-        now,
-        INCIDENT_CONFIRMATION_WINDOW,
-        INCIDENT_REARM_DELAY,
-      );
-      incidentEvents = confirmation.events;
-      incidentActive = confirmation.active;
-      lastIncidentAt = confirmation.lastEvent;
-      if (incidentEvents.length >= INCIDENT_CONFIRMATION_COUNT) {
-        incidentEvents = [];
-        showTrackingAlert();
-        if (alarmableAction) {
-          signalAutomaticThreat(`${activeMotionDescription} detectado por cámara.`);
-        }
-        setConfirmation(
-          'motionConfirmation',
-          alarmableAction ? 'confirmed' : 'confirming',
-          `Movimiento: ${activeMotionDescription.toLocaleLowerCase()}.`,
+      if (currentRole === 'admin') {
+        const alarmableAction = Boolean(action && action !== 'defensa');
+        const confirmation = updateIncidentEvents(
+          {events: incidentEvents, active: incidentActive, lastEvent: lastIncidentAt},
+          alarmableAction,
+          now,
+          INCIDENT_CONFIRMATION_WINDOW,
+          INCIDENT_REARM_DELAY,
         );
+        incidentEvents = confirmation.events;
+        incidentActive = confirmation.active;
+        lastIncidentAt = confirmation.lastEvent;
+        if (incidentEvents.length >= INCIDENT_CONFIRMATION_COUNT) {
+          incidentEvents = [];
+          showTrackingAlert();
+          if (alarmableAction) {
+            signalAutomaticThreat(`${activeMotionDescription} detectado por cámara.`);
+          }
+          setConfirmation(
+            'motionConfirmation',
+            alarmableAction ? 'confirmed' : 'confirming',
+            `Movimiento: ${activeMotionDescription.toLocaleLowerCase()}.`,
+          );
+          if (!busy && !pending && now - lastAuto > 20000) {
+            lastAuto = now;
+            createAlert('posible', `${activeMotionDescription} detectado por cámara.`);
+          }
+        } else {
+          setConfirmation(
+            'motionConfirmation',
+            action ? 'confirming' : 'off',
+            action ? `Movimiento: ${activeMotionDescription.toLocaleLowerCase()}.` : 'Movimiento: sin amenaza detectada.',
+          );
+        }
+      } else if (helpGesture.detected) {
+        byId('userSnatchStatus').textContent = 'Señal de ayuda reconocida. Aviso silencioso enviado al administrador.';
+      } else if (helpGesture.pending) {
+        byId('userSnatchStatus').textContent = 'Señal de ayuda en curso; completa palma abierta → pulgar recogido → puño.';
+      } else if (antiSnatchEnabled &&
+          (hasSuddenMovement(tracks) || Boolean(action && action !== 'defensa'))) {
+        const message = action
+          ? `${activeMotionDescription}. Posible agresión o arrebato; verifica la situación.`
+          : 'Movimiento brusco de brazo o cuerpo detectado. Posible agresión o arrebato; verifica la situación.';
+        byId('userSnatchStatus').textContent = message;
+        signalAutomaticThreat(message);
         if (!busy && !pending && now - lastAuto > 20000) {
           lastAuto = now;
-          createAlert('posible', `${activeMotionDescription} detectado por cámara.`);
+          createAlert('panico', message);
         }
       } else {
-        setConfirmation(
-          'motionConfirmation',
-          action ? 'confirming' : 'off',
-          action ? `Movimiento: ${activeMotionDescription.toLocaleLowerCase()}.` : 'Movimiento: sin amenaza detectada.',
-        );
+        byId('userSnatchStatus').textContent = antiSnatchEnabled
+          ? 'Modo antirrobo activo: esperando un movimiento brusco o una acción agresiva probable.'
+          : 'Modo antirrobo apagado.';
       }
     }
   } catch {
     detector = detectorPromise = undefined;
     tracks = [];
     handLandmarks = [];
+    helpGestureState = {};
     activeMotionDescription = '';
     updateDetectionAlertBox();
     incidentEvents = [];
     incidentActive = false;
     clearTrackingAlert();
-    byId('tracking').textContent = 'Se interrumpió el seguimiento. Reinicia la cámara.';
-    byId('trackingPerformance').textContent = 'Análisis IA interrumpido.';
+    setCameraAnalysisStatus('Se interrumpió el seguimiento. Reinicia la cámara.');
+    if (currentRole === 'admin') {
+      byId('trackingPerformance').textContent = 'Análisis IA interrumpido.';
+    }
   }
-  paint.clearRect(0, 0, overlay.width, overlay.height);
-  drawPose(paint, tracks);
-  drawHands(paint, handLandmarks, debugHands, false);
-  plainPaint.clearRect(0, 0, plainOverlay.width, plainOverlay.height);
+  if (currentRole === 'admin') {
+    paint.clearRect(0, 0, overlay.width, overlay.height);
+    drawPose(paint, tracks);
+    drawHands(paint, handLandmarks, debugHands, false);
+    plainPaint.clearRect(0, 0, plainOverlay.width, plainOverlay.height);
+  }
 }
 requestAnimationFrame(animate);
 
@@ -1539,11 +1758,123 @@ function snapshot() {
   return capture.toDataURL('image/jpeg', 0.78).split(',')[1];
 }
 
+async function liveFrameBlob() {
+  if (!camera || userVideo.readyState < 2 || !userVideo.videoWidth) return undefined;
+  const width = Math.min(640, userVideo.videoWidth);
+  const height = Math.round(width * userVideo.videoHeight / userVideo.videoWidth);
+  const frame = document.createElement('canvas');
+  frame.width = width;
+  frame.height = height;
+  const skeleton = document.createElement('canvas');
+  skeleton.width = width;
+  skeleton.height = height;
+  const skeletonPaint = skeleton.getContext('2d');
+  drawPose(skeletonPaint, tracks);
+  drawHands(skeletonPaint, handLandmarks, false, false);
+  const ctx = frame.getContext('2d');
+  ctx.translate(width, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(userVideo, 0, 0, width, height);
+  ctx.drawImage(skeleton, 0, 0, width, height);
+  return new Promise(resolve => frame.toBlob(resolve, 'image/jpeg', 0.62));
+}
+
+async function uploadLiveFrame(run) {
+  if (run !== liveShareRun || !liveShareAlertId || liveFrameBusy) return;
+  liveFrameBusy = true;
+  try {
+    const blob = await liveFrameBlob();
+    if (run !== liveShareRun) return;
+    if (!blob) {
+      void stopLiveSharing(true, 'No se recibe imagen de cámara; se detuvo la transmisión.');
+      return;
+    }
+    const response = await fetch(
+      `/api/live-frame?alert_id=${encodeURIComponent(liveShareAlertId)}`,
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'image/jpeg'},
+        body: blob,
+        signal: AbortSignal.timeout(7000),
+      },
+    );
+    if (run !== liveShareRun) return;
+    if (!response.ok) {
+      const result = await response.json();
+      if ([401, 403, 409].includes(response.status)) {
+        void stopLiveSharing(false, result.error || 'La cámara compartida ya no está activa.');
+        return;
+      }
+      throw new Error(result.error || 'No se pudo transmitir el cuadro');
+    }
+    byId('userLiveStatus').textContent =
+      'Cámara compartida en vivo con el administrador, con articulaciones del cuerpo y manos. Puedes detenerla en cualquier momento.';
+  } catch (error) {
+    if (run === liveShareRun) {
+      byId('userLiveStatus').textContent =
+        `La transmisión se interrumpió temporalmente: ${error.message || 'error de conexión'}. Reintentando…`;
+    }
+  } finally {
+    liveFrameBusy = false;
+  }
+}
+
+async function startLiveSharing(alertId) {
+  if (currentRole !== 'user' || liveShareAlertId) return;
+  if (!camera || userVideo.readyState < 2) {
+    byId('userLiveStatus').textContent =
+      'El SOS se guardó, pero la cámara no está disponible para compartir en vivo.';
+    return;
+  }
+  try {
+    const response = await fetch('/api/live-share', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({alert_id: alertId}),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'No se pudo iniciar la cámara compartida');
+    liveShareAlertId = alertId;
+    const run = ++liveShareRun;
+    byId('userStopLiveShare').hidden = false;
+    byId('userLiveStatus').textContent =
+      'SOS enviado. Compartiendo la cámara con el administrador; pulsa Detener para finalizar.';
+    void uploadLiveFrame(run);
+    clearInterval(liveShareTimer);
+    liveShareTimer = setInterval(() => void uploadLiveFrame(run), 250);
+  } catch (error) {
+    byId('userLiveStatus').textContent =
+      `El SOS se guardó, pero no se pudo iniciar la cámara en vivo: ${error.message || 'error'}.`;
+  }
+}
+
+async function stopLiveSharing(notifyServer = true, statusMessage) {
+  const alertId = liveShareAlertId;
+  liveShareAlertId = undefined;
+  liveShareRun++;
+  clearInterval(liveShareTimer);
+  liveShareTimer = undefined;
+  byId('userStopLiveShare').hidden = true;
+  byId('userLiveStatus').textContent =
+    statusMessage || 'Cámara no compartida con el administrador.';
+  if (!alertId || !notifyServer) return;
+  try {
+    const response = await fetch('/api/live-share', {method: 'DELETE'});
+    if (!response.ok) throw new Error('El servidor no pudo confirmar el cierre');
+  } catch (error) {
+    byId('userLiveStatus').textContent =
+      `Se detuvo el envío desde este dispositivo; la sesión remota expirará pronto. ${error.message || ''}`.trim();
+  }
+}
+
+byId('userStopLiveShare').onclick = () => void stopLiveSharing();
+
 function updateButtons() {
   byId('retry').hidden = busy || !pending;
 }
 
 async function save() {
+  const savedAlert = pending;
   const response = await fetch('/api/alertas', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -1588,10 +1919,15 @@ async function save() {
   if (pending.kind === 'panico') byId('panicStatus').textContent = delivery;
   pending = undefined;
   if (currentRole === 'admin') refresh();
+  if (currentRole === 'user' && savedAlert.kind === 'panico') {
+    lastAuto = performance.now();
+    void startLiveSharing(savedAlert.id);
+  }
 }
 
 async function createAlert(kind, details = '') {
   if (busy || pending) return;
+  details = details.slice(0, 250);
   busy = true;
   updateButtons();
   const alertStatus = currentRole === 'user' ? byId('userStatus') : status;
@@ -1728,9 +2064,18 @@ async function loadUsers() {
     const response = await fetch('/api/users', {cache: 'no-store'});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'No se pudo cargar la lista');
+    const chatSelect = byId('adminChatUser');
+    const previousSelection = selectedChatEmail || chatSelect.value;
+    chatSelect.replaceChildren(new Option('Selecciona un usuario', ''));
     if (!result.length) {
       list.replaceChildren(element('p', 'Todavía no hay cuentas de usuario.'));
       return;
+    }
+    for (const user of result) {
+      chatSelect.add(new Option(`${user.name} · ${user.email}`, user.email));
+    }
+    if (result.some(user => user.email === previousSelection)) {
+      chatSelect.value = previousSelection;
     }
     list.replaceChildren(...result.map(user => {
       const row = element('p', `${user.name} · ${user.email}`, 'meta');
@@ -1768,6 +2113,260 @@ byId('userForm').onsubmit = async event => {
     button.disabled = false;
   }
 };
+
+function renderChatMessages(container, rows) {
+  if (!rows.length) {
+    container.replaceChildren(element('p', 'Aún no hay mensajes.', 'hint'));
+    return;
+  }
+  container.replaceChildren(...rows.map(message => {
+    const own = message.sender_email === currentEmail;
+    const bubble = element('article', '', 'chat-message');
+    bubble.dataset.own = String(own);
+    bubble.append(
+      element('p', message.body),
+      element('small', `${own ? 'Tú' : currentRole === 'user' ? 'Administrador' : message.sender_email} · ${
+        new Date(message.created).toLocaleString('es-EC', {dateStyle: 'short', timeStyle: 'short'})
+      }`),
+    );
+    return bubble;
+  }));
+  container.scrollTop = container.scrollHeight;
+}
+
+async function refreshAdminChat() {
+  if (currentRole !== 'admin') return;
+  try {
+    const response = await fetch('/api/chat/threads', {cache: 'no-store'});
+    const threads = await response.json();
+    if (!response.ok) throw new Error(threads.error || 'Chat no disponible');
+    const select = byId('adminChatUser');
+    const previousSelection = selectedChatEmail || select.value;
+    const firstOption = new Option('Selecciona un usuario', '');
+    select.replaceChildren(firstOption);
+    for (const thread of threads) {
+      const unread = Number(thread.unread_count) || 0;
+      const label = `${thread.name} · ${thread.email}${unread ? ` (${unread} nuevos)` : ''}`;
+      select.add(new Option(label, thread.email));
+    }
+    selectedChatEmail = threads.some(thread => thread.email === previousSelection)
+      ? previousSelection
+      : '';
+    select.value = selectedChatEmail;
+    const unreadTotal = threads.reduce((total, thread) => total + (Number(thread.unread_count) || 0), 0);
+    byId('adminChatUnread').textContent = unreadTotal
+      ? `${unreadTotal} mensaje${unreadTotal === 1 ? '' : 's'} sin leer`
+      : 'Sin mensajes nuevos';
+    if (!selectedChatEmail) {
+      chatMessagesSignature = '';
+      byId('adminChatMessages').replaceChildren(
+        element('p', threads.length ? 'Selecciona una cuenta para abrir el chat.' : 'Aún no hay cuentas de usuario.', 'hint'),
+      );
+      return;
+    }
+    const messageResponse = await fetch(
+      `/api/chat/messages?user=${encodeURIComponent(selectedChatEmail)}`,
+      {cache: 'no-store'},
+    );
+    const messages = await messageResponse.json();
+    if (!messageResponse.ok) throw new Error(messages.error || 'No se pudo cargar la conversación');
+    const signature = `${selectedChatEmail}|${messages.map(message => message.id).join(',')}`;
+    if (signature !== chatMessagesSignature) {
+      renderChatMessages(byId('adminChatMessages'), messages);
+      chatMessagesSignature = signature;
+    }
+  } catch (error) {
+    byId('adminChatStatus').textContent = error.message || 'No se pudo actualizar el chat.';
+  }
+}
+
+async function refreshUserChat() {
+  if (currentRole !== 'user') return;
+  try {
+    const response = await fetch('/api/chat/messages', {cache: 'no-store'});
+    const messages = await response.json();
+    if (!response.ok) throw new Error(messages.error || 'No se pudo cargar el chat');
+    const signature = `${currentEmail}|${messages.map(message => message.id).join(',')}`;
+    if (signature !== chatMessagesSignature) {
+      renderChatMessages(byId('userChatMessages'), messages);
+      chatMessagesSignature = signature;
+    }
+  } catch (error) {
+    byId('userChatStatus').textContent = error.message || 'No se pudo actualizar el chat.';
+  }
+}
+
+async function sendAdminChatMessage(body, input = null, successMessage = 'Mensaje enviado.') {
+  const statusNode = byId('adminChatStatus');
+  if (!body) return;
+  const userEmail = selectedChatEmail;
+  if (!userEmail) {
+    statusNode.textContent = 'Selecciona primero una cuenta de usuario.';
+    return;
+  }
+  const sendButtons = [
+    ...document.querySelectorAll('#adminChatForm button[type="submit"], [data-admin-chat-status]'),
+  ];
+  sendButtons.forEach(button => { button.disabled = true; });
+  statusNode.textContent = 'Enviando actualización…';
+  try {
+    const response = await fetch('/api/chat/messages', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({body, user: userEmail}),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'No se pudo enviar el mensaje');
+    if (input) input.value = '';
+    statusNode.textContent = successMessage;
+    await refreshAdminChat();
+  } catch (error) {
+    statusNode.textContent = error.message || 'No se pudo enviar el mensaje.';
+  } finally {
+    sendButtons.forEach(button => { button.disabled = false; });
+  }
+}
+
+function showAdminNotification(message) {
+  const container = byId('adminNotifications');
+  container.hidden = false;
+  container.prepend(element('p', message));
+  while (container.children.length > 5) container.lastElementChild.remove();
+}
+
+async function pollAdminNotifications() {
+  if (currentRole !== 'admin') return;
+  try {
+    const response = await fetch('/api/notifications', {cache: 'no-store'});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Notificaciones no disponibles');
+    if (!adminNotificationsPrimed) {
+      result.alerts.forEach(alert => seenAlertNotifications.add(alert.id));
+      for (const message of result.messages) {
+        seenMessageNotifications.add(message.id);
+        showAdminNotification(`Mensaje pendiente de ${message.thread_email}: ${message.body}`);
+      }
+      adminNotificationsPrimed = true;
+      if (result.alerts.length) void refresh();
+      return;
+    }
+    let newAlert = false;
+    for (const alert of result.alerts) {
+      if (seenAlertNotifications.has(alert.id)) continue;
+      seenAlertNotifications.add(alert.id);
+      showAdminNotification(`SOS de ${alert.owner_email}: ${alert.details || 'el usuario pidió ayuda.'}`);
+      newAlert = true;
+    }
+    for (const message of result.messages) {
+      if (seenMessageNotifications.has(message.id)) continue;
+      seenMessageNotifications.add(message.id);
+      showAdminNotification(`Mensaje nuevo de ${message.thread_email}: ${message.body}`);
+    }
+    if (newAlert) void refresh();
+  } catch {
+    byId('liveFeedStatus').textContent = 'No se pudieron consultar las notificaciones.';
+  }
+}
+
+async function refreshAdminLiveFeed() {
+  if (currentRole !== 'admin' || adminLiveBusy) return;
+  adminLiveBusy = true;
+  try {
+    const response = await fetch('/api/live-feed', {cache: 'no-store'});
+    const feeds = await response.json();
+    if (!response.ok) throw new Error(feeds.error || 'Transmisiones no disponibles');
+    byId('liveFeedStatus').textContent = feeds.length
+      ? `${feeds.length} usuario${feeds.length === 1 ? '' : 's'} compartiendo`
+      : 'Sin transmisiones activas';
+    const container = byId('liveFeedList');
+    const activeEmails = new Set(feeds.map(feed => feed.email));
+    for (const [email, card] of liveFeedCards) {
+      if (!activeEmails.has(email)) {
+        card.remove();
+        liveFeedCards.delete(email);
+      }
+    }
+    for (const feed of feeds) {
+      let card = liveFeedCards.get(feed.email);
+      if (!card) {
+        card = element('article', '', 'live-feed-card');
+        card.append(element('h3', ''), element('p', '', 'meta'));
+        const image = element('img');
+        image.alt = `Cámara compartida por ${feed.name}`;
+        image.hidden = true;
+        card.append(image, element('p', 'Esperando el primer cuadro…', 'hint'));
+        liveFeedCards.set(feed.email, card);
+      }
+      const title = card.querySelector('h3');
+      const meta = card.querySelector('.meta');
+      const image = card.querySelector('img');
+      const hint = card.querySelector('.hint');
+      title.textContent = `${feed.name} · ${feed.email}`;
+      meta.textContent = `SOS ${feed.alert_id} · actualización ${new Date(feed.updated * 1000).toLocaleTimeString('es-EC')}`;
+      if (feed.jpeg) {
+        const updateToken = String(feed.updated);
+        if (image.dataset.updated !== updateToken) {
+          image.src = `data:image/jpeg;base64,${feed.jpeg}`;
+          image.dataset.updated = updateToken;
+        }
+        image.hidden = false;
+        hint.hidden = true;
+      } else {
+        image.hidden = true;
+        hint.hidden = false;
+      }
+      container.append(card);
+    }
+    if (!feeds.length) container.replaceChildren(element('p', 'Esperando una alerta de ayuda.', 'hint'));
+  } catch {
+    byId('liveFeedStatus').textContent = 'No se pudo consultar la cámara compartida.';
+  } finally {
+    adminLiveBusy = false;
+  }
+}
+
+function startAdminRealtime() {
+  clearInterval(adminSignalsTimer);
+  clearInterval(adminLiveTimer);
+  clearInterval(chatPollingTimer);
+  adminNotificationsPrimed = false;
+  seenAlertNotifications.clear();
+  seenMessageNotifications.clear();
+  chatMessagesSignature = '';
+  byId('adminNotifications').replaceChildren();
+  byId('adminNotifications').hidden = true;
+  void pollAdminNotifications();
+  void refreshAdminLiveFeed();
+  void refreshAdminChat();
+  adminSignalsTimer = setInterval(pollAdminNotifications, 2000);
+  adminLiveTimer = setInterval(refreshAdminLiveFeed, 250);
+  chatPollingTimer = setInterval(refreshAdminChat, 2000);
+}
+
+function startUserChatPolling() {
+  clearInterval(chatPollingTimer);
+  chatMessagesSignature = '';
+  void refreshUserChat();
+  chatPollingTimer = setInterval(refreshUserChat, 2000);
+}
+
+byId('adminChatUser').onchange = () => {
+  selectedChatEmail = byId('adminChatUser').value;
+  chatMessagesSignature = '';
+  void refreshAdminChat();
+};
+byId('adminChatForm').onsubmit = event => {
+  event.preventDefault();
+  const input = byId('adminChatText');
+  void sendAdminChatMessage(input.value.trim(), input);
+};
+for (const button of document.querySelectorAll('[data-admin-chat-status]')) {
+  button.onclick = () => void sendAdminChatMessage(
+    button.dataset.adminChatStatus,
+    null,
+    'Actualización enviada al usuario.',
+  );
+}
 
 async function deleteAlert(alertId) {
   const allAlerts = !alertId;
@@ -1811,13 +2410,17 @@ function prepareAlarmAudio() {
     }
     if (sirenContext.state !== 'running') {
       sirenContext.resume().catch(() => {
-        byId('panicStatus').textContent =
-          'El navegador bloqueó el sonido. Pulsa “Habilitar sonido de alarma” cuando aparezca.';
+        const message =
+          'El navegador bloqueó el sonido. Pulsa “Habilitar sonido de alarma” para reintentarlo.';
+        byId('panicStatus').textContent = message;
+        if (currentRole === 'user') byId('userStatus').textContent = message;
       });
     }
   } catch {
-    byId('panicStatus').textContent =
+    const message =
       'No se pudo preparar el sonido de alarma. Comprueba que el navegador permita audio.';
+    byId('panicStatus').textContent = message;
+    if (currentRole === 'user') byId('userStatus').textContent = message;
   }
 }
 
@@ -1835,10 +2438,13 @@ function startSiren() {
   if (context.state !== 'running') {
     context.resume().catch(() => {
       if (alarmActive && sirenContext === context) {
-        byId('panic').textContent = 'Habilitar sonido de alarma';
-        byId('panic').hidden = false;
-        byId('panicStatus').textContent =
+        const button = byId(currentRole === 'user' ? 'userPanic' : 'panic');
+        button.textContent = 'Habilitar sonido de alarma';
+        button.hidden = false;
+        const message =
           'El navegador bloqueó el sonido. Pulsa Habilitar sonido de alarma para permitirlo.';
+        byId('panicStatus').textContent = message;
+        if (currentRole === 'user') byId('userStatus').textContent = message;
       }
     });
   }
@@ -1869,7 +2475,9 @@ function activateAlarm(message, automatic = false) {
     );
   } catch {
     stopSiren();
-    byId('panicStatus').textContent = 'No se pudo iniciar el sonido de la alarma en este navegador.';
+    const message = 'No se pudo iniciar el sonido de la alarma en este navegador.';
+    byId('panicStatus').textContent = message;
+    if (currentRole === 'user') byId('userStatus').textContent = message;
     setAlarmIndicator('error', 'ALARMA SIN SONIDO');
   }
 }
@@ -1918,6 +2526,18 @@ byId('panic').onclick = async () => {
   await createAlert('panico', 'Alarma de pánico activada por el usuario');
 };
 byId('userPanic').onclick = async () => {
+  if (alarmActive) {
+    try {
+      startSiren();
+      byId('userPanic').hidden = true;
+      byId('userStatus').textContent = 'Alarma sonora activada.';
+    } catch {
+      stopSiren();
+      byId('userStatus').textContent =
+        'No se pudo iniciar el sonido de la alarma en este navegador.';
+    }
+    return;
+  }
   const button = byId('userPanic');
   button.disabled = true;
   activateAlarm('Alerta de pánico activada. Guardando ubicación y capturas; WhatsApp requiere confirmación manual.');
@@ -1928,6 +2548,10 @@ byId('userPanic').onclick = async () => {
   } finally {
     button.disabled = false;
   }
+};
+byId('userAntiSnatch').onclick = () => {
+  setAntiSnatchMode(!antiSnatchEnabled);
+  if (antiSnatchEnabled) prepareAlarmAudio();
 };
 byId('userStopAlarm').onclick = () => deactivateAlarm('Alarma local desactivada.');
 byId('stopAlarm').onclick = deactivateAlarm;

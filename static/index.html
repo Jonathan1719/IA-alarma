@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Alerta IA | Monitor local</title>
-<link rel="stylesheet" href="/style.css?v=20261209-false-alarms-3">
-<script type="module" src="/app.js?v=20261209-manual-whatsapp-1"></script>
+<link rel="stylesheet" href="/style.css?v=20261221-mobile-live-1">
+<script type="module" src="/app.js?v=20261221-mobile-live-1"></script>
 </head>
 <body>
 <header>
@@ -26,6 +26,10 @@
 <input id="authEmail" type="email" autocomplete="username" maxlength="254" required>
 <label for="authPassword">Contraseña</label>
 <input id="authPassword" type="password" autocomplete="current-password" minlength="8" maxlength="128" required>
+<div id="userNameField" hidden>
+<label for="authName">Nombres y apellidos</label>
+<input id="authName" type="text" autocomplete="name" maxlength="80">
+</div>
 <div id="whatsappField" hidden>
 <label for="authWhatsapp">WhatsApp en formato internacional</label>
 <input id="authWhatsapp" type="tel" inputmode="tel" autocomplete="tel" placeholder="+593 983 625 739" pattern="[+0-9 ()-]{9,20}" maxlength="20">
@@ -36,6 +40,7 @@
 <input id="authRegistrationKey" type="password" autocomplete="off" maxlength="128">
 </div>
 <button id="authSubmit" type="submit">Iniciar sesión</button>
+<button id="authModeToggle" type="button" hidden>Crear cuenta de usuario</button>
 <p id="authStatus" role="alert" aria-live="polite"></p>
 <button id="authRetry" type="button" hidden>Reintentar conexión</button>
 </form>
@@ -43,6 +48,7 @@
 </main>
 <main id="appView" hidden>
 <section class="heading"><h1 id="dashboardTitle">Monitoreo de seguridad</h1><p id="dashboardIntro">La cámara, el micrófono y la detección de voz se inician automáticamente al iniciar sesión.</p></section>
+<div id="adminNotifications" class="admin-notifications" role="status" aria-live="assertive" hidden></div>
 <div class="layout admin-only" id="adminLayout">
 <section class="card camera">
 <div class="section-head"><div><span class="eyebrow">LIVE FEED / 01</span><h2>Cámara en vivo</h2></div><span id="camState">Apagada</span></div>
@@ -63,6 +69,11 @@
 <p class="weapon-status" id="weaponStatus" role="status" aria-live="polite">Detector local OWLv2 apagado.</p>
 <button id="speech" type="button">Activar detección de amenazas por voz</button>
 <p class="hint" id="speechStatus" role="status">Se inicia automáticamente. Chrome puede procesar audio mediante su servicio; solo se guarda el texto coincidente, no grabaciones. Las amenazas requieren dos frases en 8 segundos; una frase explícita de autolesión activa la alarma de inmediato.</p>
+</section>
+<section class="card admin-only live-monitor">
+<div class="section-head"><h2>Cámaras compartidas por SOS</h2><span id="liveFeedStatus" class="meta">Sin transmisiones activas</span></div>
+<p class="hint">Solo aparecen después de una alerta de ayuda y mientras el usuario mantenga activa la opción de compartir. Se reciben hasta cuatro cuadros por segundo con el esqueleto y las articulaciones; no se guarda video y el usuario puede detener la transmisión. La fluidez depende de la conexión.</p>
+<div id="liveFeedList"><p class="hint">Esperando una alerta de ayuda.</p></div>
 </section>
 <div class="location-panel admin-only" id="adminLocation">
 <h3>UBICACIÓN / MAPA</h3>
@@ -107,7 +118,7 @@
 </div>
 <section class="card admin-only user-management">
 <div class="section-head"><h2>Cuentas de usuario</h2></div>
-<p class="hint">Solo el administrador puede crear cuentas. Los usuarios pueden enviar pánico y verán su cámara y ubicación en su propio dispositivo.</p>
+<p class="hint">El administrador puede crear cuentas; los usuarios también pueden registrarse desde el puerto 8000. Los usuarios ven su cámara y ubicación en su dispositivo; la cámara solo se comparte con el administrador después de una alerta de ayuda, hasta que el usuario la detenga.</p>
 <form id="userForm" class="contact-form">
 <div class="contact-field"><label for="newUserName">Nombre</label><input id="newUserName" maxlength="80" required></div>
 <div class="contact-field"><label for="newUserEmail">Correo</label><input id="newUserEmail" type="email" maxlength="254" required></div>
@@ -117,27 +128,23 @@
 <p id="adminUserStatus" class="hint" role="status" aria-live="polite"></p>
 <div id="userList"><p>Cargando usuarios…</p></div>
 </section>
-<section id="userView" class="user-view" hidden>
-<div class="card">
-<div class="section-head"><div><span class="eyebrow">CÁMARA DEL DISPOSITIVO</span><h2>Vista normal en vivo</h2></div><span id="userCamState">Apagada</span></div>
-<div class="viewer"><video id="userVideo" muted playsinline></video><p id="userCameraPlaceholder">Cámara apagada</p></div>
-<p class="hint">La cámara se muestra en este dispositivo. El administrador recibe capturas y ubicación cuando se activa el pánico; no se transmite video continuo.</p>
-<div class="panic-panel">
-<h3>Necesito ayuda</h3>
-<button id="userPanic" class="panic" type="button">ENVIAR ALERTA DE PÁNICO</button>
-<button id="userStopAlarm" class="panic-stop" type="button" hidden>Apagar alarma local</button>
-<p id="userStatus" class="hint" role="status" aria-live="polite">Al activar pánico se guardarán capturas y ubicación; WhatsApp abrirá un mensaje para que elijas destinatario y confirmes Enviar.</p>
+<section class="card admin-only chat-panel">
+<div class="section-head"><h2>Mensajes directos</h2><span id="adminChatUnread" class="meta">Sin mensajes nuevos</span></div>
+<label for="adminChatUser">Conversación con usuario</label>
+<select id="adminChatUser"><option value="">Selecciona un usuario</option></select>
+<div id="adminChatMessages" class="chat-messages" role="log" aria-live="polite"><p class="hint">Selecciona una cuenta para abrir el chat.</p></div>
+<p class="hint">Selecciona un usuario para enviarle una respuesta rápida:</p>
+<div class="chat-status-actions">
+<button type="button" data-admin-chat-status="Alerta recibida">Alerta recibida</button>
+<button type="button" data-admin-chat-status="Voy en camino">Voy en camino</button>
+<button type="button" data-admin-chat-status="Emergencia registrada">Emergencia registrada</button>
 </div>
-<div class="location-panel">
-<h3>Mi ubicación en vivo</h3>
-<label for="userAddress">Dirección actual</label>
-<input id="userAddress" maxlength="250" readonly placeholder="Esperando permiso de ubicación…">
-<p id="userLocationStatus" class="hint" role="status">Permite la ubicación para mostrar la dirección.</p>
-<div id="userMapPlaceholder" class="map-placeholder"><span>MAPA EN ESPERA</span></div>
-<iframe id="userMap" title="Mapa de tu ubicación actual" loading="lazy" hidden></iframe>
-<a id="userOpenMap" href="#" target="_blank" rel="noopener noreferrer" hidden>Abrir ubicación en Google Maps</a>
-</div>
-</div>
+<form id="adminChatForm" class="chat-form">
+<label for="adminChatText">Mensaje para el usuario</label>
+<textarea id="adminChatText" maxlength="2000" rows="3" required></textarea>
+<button type="submit">Enviar mensaje</button>
+</form>
+<p id="adminChatStatus" class="hint" role="status" aria-live="polite"></p>
 </section>
 <h3>Contactos de emergencia</h3>
 <p class="hint" id="primaryContactInfo">Los mensajes se preparan para la cuenta y los contactos agregados. Debes abrir cada chat y pulsar Enviar.</p>
@@ -159,6 +166,47 @@
 <button id="retry" hidden>Reintentar guardado</button>
 </section>
 </div>
+<section id="userView" class="user-view" hidden>
+<div class="card">
+<div class="section-head"><div><span class="eyebrow">CÁMARA DEL DISPOSITIVO</span><h2>Vista normal en vivo</h2></div><span id="userCamState">Apagada</span></div>
+<div class="viewer"><video id="userVideo" muted playsinline></video><p id="userCameraPlaceholder">Cámara apagada</p></div>
+<p id="userDetectionStatus" class="hint" role="status" aria-live="polite">Detector apagado.</p>
+<p id="userWeaponStatus" class="weapon-status" role="status" aria-live="polite">Detector de objetos apagado.</p>
+<button id="userAntiSnatch" type="button" aria-pressed="true">Desactivar modo antirrobo</button>
+<p id="userSnatchStatus" class="hint" role="status" aria-live="polite">Modo antirrobo activo: alarma y aviso al administrador ante movimiento brusco de brazo/cuerpo o acción agresiva probable. No confirma un robo y puede dar falsas alarmas.</p>
+<p id="userLiveStatus" class="hint" role="status" aria-live="polite">La cámara no se comparte con el administrador salvo durante una alerta de ayuda.</p>
+<button id="userStopLiveShare" type="button" hidden>Detener transmisión al administrador</button>
+<div class="panic-panel">
+<h3>Necesito ayuda</h3>
+<button id="userPanic" class="panic" type="button">ENVIAR ALERTA DE PÁNICO</button>
+<button id="userStopAlarm" class="panic-stop" type="button" hidden>Apagar alarma local</button>
+<p id="userStatus" class="hint" role="status" aria-live="polite">Al activar pánico se guardarán capturas y ubicación; WhatsApp abrirá un mensaje para que elijas destinatario y confirmes Enviar.</p>
+</div>
+<div class="location-panel">
+<h3>Mi ubicación en vivo</h3>
+<label for="userAddress">Dirección actual</label>
+<input id="userAddress" maxlength="250" readonly placeholder="Esperando permiso de ubicación…">
+<p id="userLocationStatus" class="hint" role="status">Permite la ubicación para mostrar la dirección.</p>
+<div id="userMapPlaceholder" class="map-placeholder"><span>MAPA EN ESPERA</span></div>
+<iframe id="userMap" title="Mapa de tu ubicación actual" loading="lazy" hidden></iframe>
+<a id="userOpenMap" href="#" target="_blank" rel="noopener noreferrer" hidden>Abrir ubicación en Google Maps</a>
+</div>
+<div class="location-panel">
+<h3>Detección de voz y señal de ayuda</h3>
+<p class="hint">El reconocimiento de voz se inicia al entrar. El navegador puede enviar audio a su servicio de reconocimiento; no se guardan grabaciones. Se buscan amenazas, insultos y frases como «ayuda» o «auxilio».</p>
+<button id="userSpeech" type="button">Activar detección de voz</button>
+<p id="userSpeechStatus" class="hint" role="status" aria-live="polite">Preparando el reconocimiento de voz…</p>
+<p id="userVoiceConfirmation" class="confirm-readout" role="status" aria-live="polite">Voz: esperando detección.</p>
+<p id="userHandSignalStatus" class="hint" role="status" aria-live="polite">Señal de mano: palma abierta → pulgar recogido → puño cerrado. Al reconocerla, se avisa al administrador en silencio.</p>
+</div>
+<div class="location-panel chat-panel">
+<h3>Actualizaciones del administrador</h3>
+<p class="hint">Las alertas de ayuda y detección se envían automáticamente. Aquí verás las respuestas del administrador.</p>
+<div id="userChatMessages" class="chat-messages" role="log" aria-live="polite"><p class="hint">Aún no hay mensajes.</p></div>
+<p id="userChatStatus" class="hint" role="status" aria-live="polite"></p>
+</div>
+</div>
+</section>
 <section class="card history admin-only">
 <div class="section-head">
 <h2>Historial y evidencias</h2>

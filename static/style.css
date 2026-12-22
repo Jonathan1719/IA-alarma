@@ -177,6 +177,27 @@ body[data-role=admin] main{max-width:1600px;padding-inline:16px}
 .user-management{margin-top:18px}
 .user-management .contact-form{grid-template-columns:repeat(3,minmax(0,1fr))}
 .user-management .contact-form button{grid-column:1/-1}
+.admin-notifications{margin:12px 0;padding:12px 14px;border:1px solid #ff647b;border-radius:9px;background:rgba(95,18,37,.62);color:#fff0f2}
+.admin-notifications p{margin:4px 0}
+.live-monitor,.chat-panel{margin-top:18px}
+.layout.admin-only>.live-monitor,.layout.admin-only>.chat-panel{grid-column:1/-1}
+.live-feed-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:12px}
+.live-feed-card{min-width:0;padding:12px;border:1px solid var(--line);border-radius:9px;background:rgba(5,15,27,.6)}
+.live-feed-card h3{margin:0 0 6px}
+.live-feed-card img{display:block;width:100%;max-height:520px;object-fit:contain;background:#050b13;border-radius:7px}
+.live-feed-card .meta{margin:5px 0}
+.chat-status-actions{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 12px}
+.chat-panel select,.chat-form textarea{width:100%;padding:10px;border:1px solid #2b4662;border-radius:8px;background:#091727;color:#e5f1ff}
+.chat-messages{display:grid;gap:8px;max-height:320px;overflow:auto;margin:12px 0;padding:10px;border:1px solid var(--line);border-radius:8px;background:rgba(5,15,27,.6)}
+.chat-message{max-width:92%;padding:8px 10px;border:1px solid #2b4662;border-radius:9px;background:#102238;overflow-wrap:anywhere}
+.chat-message[data-own=true]{justify-self:end;border-color:rgba(98,229,223,.5);background:rgba(29,77,83,.42)}
+.chat-message p{margin:4px 0;white-space:pre-wrap}
+.chat-message small{color:var(--muted)}
+.chat-form{display:grid;gap:7px}
+.chat-form label{font-size:13px;font-weight:650}
+.chat-form textarea{resize:vertical;min-height:72px}
+.chat-form button{justify-self:start}
+.chat-panel>[role=status]{min-height:1.4em}
 @media(max-width:600px){.camera-pair{grid-template-columns:1fr}.user-management .contact-form{grid-template-columns:1fr}}
 @media(max-width:860px){.layout{grid-template-columns:1fr}main{padding:20px 12px}header{padding-inline:12px}}
 @media(max-width:430px){.contact-form{grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:8px}}
