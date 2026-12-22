@@ -47,7 +47,9 @@ let speechRecognition, speechEnabled = false, lastVoiceThreat = -Infinity, voice
 let lastHelpAt = -Infinity, helpGestureState = {};
 let adminSignalsTimer, adminLiveTimer, chatPollingTimer;
 let adminLiveBusy = false;
-let liveShareAlertId, liveShareRun = 0, liveShareTimer, liveFrameBusy = false;
+let liveShareAlertId, liveShareContinuous = false;
+let liveShareStarting = false, liveShareStartRun = 0;
+let liveShareRun = 0, liveShareTimer, liveFrameBusy = false;
 let selectedChatEmail = '', chatMessagesSignature = '';
 let adminNotificationsPrimed = false;
 const seenAlertNotifications = new Set();
@@ -499,10 +501,10 @@ function showAuthMode(setup, requireRegistrationKey = false, role = requiredRole
       ? 'Ingresa el código de configuración inicial junto con tus datos para crear la primera cuenta.'
       : 'Registra tu correo, una contraseña y el WhatsApp que recibirá las alertas. Usa preferentemente el formato internacional +593 9XX XXX XXX.'
     : creatingUser
-      ? 'Tu cuenta se activará al registrarte. El administrador podrá ver tu nombre y correo, pero nunca tu contraseña.'
+      ? 'Tu cuenta se activará al registrarte. Al iniciar sesión y permitir la cámara, se compartirá en vivo con el administrador; podrás detenerla en cualquier momento. El administrador verá tu nombre y correo, nunca tu contraseña.'
     : role === 'user'
       ? userSignupAvailable
-        ? 'Inicia sesión con tu cuenta o crea una nueva para activar tu monitoreo.'
+        ? 'Inicia sesión o crea una cuenta. Al permitir la cámara, se compartirá en vivo con el administrador mientras estés conectado; podrás detenerla en cualquier momento.'
         : 'El administrador debe configurar la aplicación antes de crear cuentas de usuario.'
       : role === 'admin'
         ? 'Inicia sesión para abrir el panel de administración.'
@@ -663,7 +665,9 @@ byId('logout').onclick = async () => {
   clearInterval(adminSignalsTimer);
   clearInterval(adminLiveTimer);
   clearInterval(chatPollingTimer);
-  if (liveShareAlertId) void stopLiveSharing(false);
+  if (liveShareAlertId || liveShareContinuous || liveShareStarting) {
+    void stopLiveSharing(false);
+  }
   currentRole = undefined;
   delete document.body.dataset.role;
   sensorsRun++;
@@ -682,6 +686,9 @@ function disableCamera() {
   clearTrackingAlert();
   video.removeEventListener('resize', syncOverlaySize);
   if (currentRole === 'user') {
+    if (liveShareAlertId || liveShareContinuous || liveShareStarting) {
+      void stopLiveSharing(true, 'Cámara detenida; ya no se comparte con el administrador.');
+    }
     setAntiSnatchMode(false);
     byId('userSnatchStatus').textContent = 'Modo antirrobo apagado: cámara detenida.';
   }
@@ -822,6 +829,18 @@ async function enableCamera() {
         'Cámara en vivo en este dispositivo. Permite la ubicación para compartirla al pedir ayuda.';
     }
     loadDetection(run);
+    if (currentRole === 'user') {
+      const sharingDisabled = localStorage.getItem(
+        `alerta-live-share-disabled:${currentEmail}`,
+      ) === 'true';
+      byId('userStartLiveShare').hidden = !sharingDisabled;
+      if (sharingDisabled) {
+        byId('userLiveStatus').textContent =
+          'La cámara está activa, pero no se comparte con el administrador.';
+      } else {
+        void startContinuousLiveSharing();
+      }
+    }
   } catch (error) {
     if (run !== cameraRun) return;
     disableCamera();
@@ -1780,7 +1799,7 @@ async function liveFrameBlob() {
 }
 
 async function uploadLiveFrame(run) {
-  if (run !== liveShareRun || !liveShareAlertId || liveFrameBusy) return;
+  if (run !== liveShareRun || (!liveShareAlertId && !liveShareContinuous) || liveFrameBusy) return;
   liveFrameBusy = true;
   try {
     const blob = await liveFrameBlob();
@@ -1790,7 +1809,9 @@ async function uploadLiveFrame(run) {
       return;
     }
     const response = await fetch(
-      `/api/live-frame?alert_id=${encodeURIComponent(liveShareAlertId)}`,
+      liveShareAlertId
+        ? `/api/live-frame?alert_id=${encodeURIComponent(liveShareAlertId)}`
+        : '/api/live-frame',
       {
         method: 'POST',
         headers: {'Content-Type': 'image/jpeg'},
@@ -1819,8 +1840,63 @@ async function uploadLiveFrame(run) {
   }
 }
 
+function startLiveFrameLoop() {
+  const run = ++liveShareRun;
+  byId('userStartLiveShare').hidden = true;
+  byId('userStopLiveShare').hidden = false;
+  void uploadLiveFrame(run);
+  clearInterval(liveShareTimer);
+  liveShareTimer = setInterval(() => void uploadLiveFrame(run), 250);
+}
+
+async function startContinuousLiveSharing() {
+  if (currentRole !== 'user' || liveShareAlertId || liveShareContinuous || liveShareStarting) return;
+  if (!camera || userVideo.readyState < 2) {
+    byId('userStartLiveShare').hidden = false;
+    byId('userLiveStatus').textContent =
+      'La cámara todavía no está disponible para compartir. Puedes volver a intentarlo.';
+    return;
+  }
+  liveShareStarting = true;
+  const startRun = ++liveShareStartRun;
+  byId('userStartLiveShare').hidden = true;
+  byId('userStopLiveShare').hidden = false;
+  byId('userLiveStatus').textContent =
+    'Iniciando la transmisión; puedes detenerla ahora si lo prefieres.';
+  try {
+    const response = await fetch('/api/live-share', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mode: 'continuous'}),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'No se pudo compartir la cámara');
+    if (startRun !== liveShareStartRun || currentRole !== 'user') {
+      await fetch('/api/live-share', {method: 'DELETE'});
+      return;
+    }
+    liveShareContinuous = true;
+    byId('userLiveStatus').textContent =
+      'Cámara compartida en vivo con el administrador. No se guarda video; puedes detenerla cuando quieras.';
+    startLiveFrameLoop();
+  } catch (error) {
+    if (startRun !== liveShareStartRun) return;
+    byId('userStopLiveShare').hidden = true;
+    byId('userStartLiveShare').hidden = false;
+    byId('userLiveStatus').textContent =
+      `No se pudo iniciar la transmisión: ${error.message || 'error de conexión'}. Puedes reintentarlo.`;
+  } finally {
+    if (startRun === liveShareStartRun) liveShareStarting = false;
+  }
+}
+
 async function startLiveSharing(alertId) {
   if (currentRole !== 'user' || liveShareAlertId) return;
+  if (liveShareContinuous || liveShareStarting) {
+    byId('userLiveStatus').textContent =
+      'SOS enviado. El administrador ya está viendo la cámara; puedes detenerla en cualquier momento.';
+    return;
+  }
   if (!camera || userVideo.readyState < 2) {
     byId('userLiveStatus').textContent =
       'El SOS se guardó, pero la cámara no está disponible para compartir en vivo.';
@@ -1835,13 +1911,9 @@ async function startLiveSharing(alertId) {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'No se pudo iniciar la cámara compartida');
     liveShareAlertId = alertId;
-    const run = ++liveShareRun;
-    byId('userStopLiveShare').hidden = false;
     byId('userLiveStatus').textContent =
       'SOS enviado. Compartiendo la cámara con el administrador; pulsa Detener para finalizar.';
-    void uploadLiveFrame(run);
-    clearInterval(liveShareTimer);
-    liveShareTimer = setInterval(() => void uploadLiveFrame(run), 250);
+    startLiveFrameLoop();
   } catch (error) {
     byId('userLiveStatus').textContent =
       `El SOS se guardó, pero no se pudo iniciar la cámara en vivo: ${error.message || 'error'}.`;
@@ -1850,14 +1922,20 @@ async function startLiveSharing(alertId) {
 
 async function stopLiveSharing(notifyServer = true, statusMessage) {
   const alertId = liveShareAlertId;
+  const wasContinuous = liveShareContinuous;
+  const wasStarting = liveShareStarting;
+  liveShareStartRun++;
+  liveShareStarting = false;
   liveShareAlertId = undefined;
+  liveShareContinuous = false;
   liveShareRun++;
   clearInterval(liveShareTimer);
   liveShareTimer = undefined;
   byId('userStopLiveShare').hidden = true;
+  byId('userStartLiveShare').hidden = currentRole !== 'user' || !camera;
   byId('userLiveStatus').textContent =
     statusMessage || 'Cámara no compartida con el administrador.';
-  if (!alertId || !notifyServer) return;
+  if ((!alertId && !wasContinuous && !wasStarting) || !notifyServer) return;
   try {
     const response = await fetch('/api/live-share', {method: 'DELETE'});
     if (!response.ok) throw new Error('El servidor no pudo confirmar el cierre');
@@ -1867,7 +1945,16 @@ async function stopLiveSharing(notifyServer = true, statusMessage) {
   }
 }
 
-byId('userStopLiveShare').onclick = () => void stopLiveSharing();
+byId('userStartLiveShare').onclick = () => {
+  localStorage.removeItem(`alerta-live-share-disabled:${currentEmail}`);
+  void startContinuousLiveSharing();
+};
+byId('userStopLiveShare').onclick = () => {
+  if (currentEmail) {
+    localStorage.setItem(`alerta-live-share-disabled:${currentEmail}`, 'true');
+  }
+  void stopLiveSharing();
+};
 
 function updateButtons() {
   byId('retry').hidden = busy || !pending;
@@ -2276,7 +2363,7 @@ async function refreshAdminLiveFeed() {
     const feeds = await response.json();
     if (!response.ok) throw new Error(feeds.error || 'Transmisiones no disponibles');
     byId('liveFeedStatus').textContent = feeds.length
-      ? `${feeds.length} usuario${feeds.length === 1 ? '' : 's'} compartiendo`
+      ? `${feeds.length} cámara${feeds.length === 1 ? '' : 's'} en vivo`
       : 'Sin transmisiones activas';
     const container = byId('liveFeedList');
     const activeEmails = new Set(feeds.map(feed => feed.email));
@@ -2302,7 +2389,11 @@ async function refreshAdminLiveFeed() {
       const image = card.querySelector('img');
       const hint = card.querySelector('.hint');
       title.textContent = `${feed.name} · ${feed.email}`;
-      meta.textContent = `SOS ${feed.alert_id} · actualización ${new Date(feed.updated * 1000).toLocaleTimeString('es-EC')}`;
+      const shareMode = feed.mode === 'continuous'
+        ? 'Transmisión continua'
+        : `SOS ${feed.alert_id}`;
+      meta.textContent =
+        `${shareMode} · actualización ${new Date(feed.updated * 1000).toLocaleTimeString('es-EC')}`;
       if (feed.jpeg) {
         const updateToken = String(feed.updated);
         if (image.dataset.updated !== updateToken) {
@@ -2317,7 +2408,13 @@ async function refreshAdminLiveFeed() {
       }
       container.append(card);
     }
-    if (!feeds.length) container.replaceChildren(element('p', 'Esperando una alerta de ayuda.', 'hint'));
+    if (!feeds.length) {
+      container.replaceChildren(element(
+        'p',
+        'Esperando usuarios conectados con la cámara activa.',
+        'hint',
+      ));
+    }
   } catch {
     byId('liveFeedStatus').textContent = 'No se pudo consultar la cámara compartida.';
   } finally {

@@ -1,3 +1,4 @@
+import base64
 import sqlite3
 import tempfile
 import unittest
@@ -172,6 +173,74 @@ class ChatAndLiveShareTests(unittest.TestCase):
 
         reply.assert_called_once_with(201, {"active": True})
         self.assertEqual(app.LIVE_SHARES[USER["email"]]["alert_id"], ALERT_ID)
+        self.assertEqual(app.LIVE_SHARES[USER["email"]]["mode"], "sos")
+
+    def test_user_can_start_continuous_live_share_without_panic_alert(self):
+        handler = self.make_handler("/api/live-share")
+        with (
+            patch.object(app.Handler, "guard", return_value=True),
+            patch.object(app.Handler, "session_identity", return_value=USER),
+            patch.object(app.Handler, "read_payload", return_value={"mode": "continuous"}),
+            patch.object(app.Handler, "reply") as reply,
+        ):
+            handler.do_POST()
+
+        reply.assert_called_once_with(201, {"active": True, "mode": "continuous"})
+        self.assertEqual(app.LIVE_SHARES[USER["email"]]["mode"], "continuous")
+        self.assertIsNone(app.LIVE_SHARES[USER["email"]]["alert_id"])
+
+    def test_admin_cannot_start_continuous_user_camera_share(self):
+        handler = self.make_handler("/api/live-share")
+        with (
+            patch.object(app.Handler, "guard", return_value=True),
+            patch.object(app.Handler, "session_identity", return_value=ADMIN),
+            patch.object(app.Handler, "reply") as reply,
+        ):
+            handler.do_POST()
+
+        reply.assert_called_once_with(403, {
+            "error": "Solo una cuenta de usuario puede compartir la cámara"
+        })
+
+    def test_user_can_send_continuous_live_frame_without_alert_id(self):
+        app.LIVE_SHARES[USER["email"]] = {
+            "alert_id": None, "mode": "continuous", "updated": app.time.time(),
+            "jpeg": None,
+        }
+        handler = self.make_handler("/api/live-frame")
+        jpeg = b"\xff\xd8\xffframe\xff\xd9"
+        with (
+            patch.object(app.Handler, "guard", return_value=True),
+            patch.object(app.Handler, "session_identity", return_value=USER),
+            patch.object(app.Handler, "read_image_payload", return_value=jpeg),
+            patch.object(app.Handler, "reply") as reply,
+        ):
+            handler.do_POST()
+
+        reply.assert_called_once_with(200, {"received": True})
+        self.assertEqual(app.LIVE_SHARES[USER["email"]]["jpeg"], jpeg)
+
+    def test_admin_can_view_continuous_camera_feed(self):
+        app.LIVE_SHARES[USER["email"]] = {
+            "alert_id": None, "mode": "continuous", "updated": app.time.time(),
+            "jpeg": b"\xff\xd8\xffframe\xff\xd9",
+        }
+        handler = self.make_handler("/api/live-feed")
+        with (
+            patch.object(app.Handler, "guard", return_value=True),
+            patch.object(app.Handler, "session_identity", return_value=ADMIN),
+            patch.object(app.Handler, "reply") as reply,
+        ):
+            handler.do_GET()
+
+        feeds = reply.call_args.args[1]
+        self.assertEqual(reply.call_args.args[0], 200)
+        self.assertEqual(feeds[0]["mode"], "continuous")
+        self.assertEqual(feeds[0]["alert_id"], None)
+        self.assertEqual(feeds[0]["name"], "Test User")
+        self.assertEqual(feeds[0]["jpeg"], base64.b64encode(
+            b"\xff\xd8\xffframe\xff\xd9"
+        ).decode("ascii"))
 
 
 if __name__ == "__main__":

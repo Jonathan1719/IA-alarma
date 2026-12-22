@@ -526,7 +526,8 @@ class Handler(BaseHTTPRequestHandler):
                     if now - share["updated"] > 12:
                         LIVE_SHARES.pop(email, None)
                 shares = [
-                    {"alert_id": share["alert_id"], "email": email,
+                    {"alert_id": share.get("alert_id"), "mode": share.get("mode", "sos"),
+                     "email": email,
                      "updated": share["updated"], "jpeg": base64.b64encode(share["jpeg"]).decode("ascii")
                      if share.get("jpeg") else None}
                     for email, share in LIVE_SHARES.items()
@@ -637,10 +638,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/live-share":
             if identity is None or identity["role"] != "user":
-                self.reply(403, {"error": "Solo una cuenta de usuario puede iniciar la cámara de ayuda"})
+                self.reply(403, {"error": "Solo una cuenta de usuario puede compartir la cámara"})
                 return
             try:
                 payload = self.read_payload()
+                mode = payload.get("mode", "sos")
+                if mode == "continuous":
+                    with LIVE_SHARES_LOCK:
+                        LIVE_SHARES[identity["email"]] = {
+                            "alert_id": None, "mode": "continuous",
+                            "updated": time.time(), "jpeg": None,
+                        }
+                    self.reply(201, {"active": True, "mode": "continuous"})
+                    return
+                if mode != "sos":
+                    raise ValueError()
                 alert_id = payload["alert_id"]
                 if (not isinstance(alert_id, str) or len(alert_id) != 36
                         or any(char not in "0123456789abcdef-" for char in alert_id)):
@@ -659,7 +671,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with LIVE_SHARES_LOCK:
                 LIVE_SHARES[identity["email"]] = {
-                    "alert_id": alert_id, "updated": time.time(), "jpeg": None,
+                    "alert_id": alert_id, "mode": "sos",
+                    "updated": time.time(), "jpeg": None,
                 }
             self.reply(201, {"active": True})
             return
@@ -667,9 +680,9 @@ class Handler(BaseHTTPRequestHandler):
             if identity is None or identity["role"] != "user":
                 self.reply(403, {"error": "Solo una cuenta de usuario puede enviar cuadros"})
                 return
-            alert_id = parse_qs(urlsplit(self.path).query).get("alert_id", [""])[0]
-            if (len(alert_id) != 36
-                    or any(char not in "0123456789abcdef-" for char in alert_id)):
+            requested_alert_id = parse_qs(urlsplit(self.path).query).get("alert_id", [""])[0]
+            if requested_alert_id and (len(requested_alert_id) != 36
+                    or any(char not in "0123456789abcdef-" for char in requested_alert_id)):
                 self.reply(400, {"error": "Alerta de ayuda inválida"})
                 return
             try:
@@ -679,28 +692,44 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 self.reply(400, {"error": str(error)})
                 return
-            with closing(sqlite3.connect(DB)) as db:
-                active_alert = db.execute("""
-                    SELECT 1 FROM alerts
-                    WHERE id=? AND owner_email=? AND kind='panico'
-                """, (alert_id, identity["email"])).fetchone()
-            if not active_alert:
-                with LIVE_SHARES_LOCK:
-                    share = LIVE_SHARES.get(identity["email"])
-                    if share and share["alert_id"] == alert_id:
-                        LIVE_SHARES.pop(identity["email"], None)
-                self.reply(409, {"error": "La alerta de ayuda ya no está disponible"})
-                return
             with LIVE_SHARES_LOCK:
                 share = LIVE_SHARES.get(identity["email"])
-                active = share and share["alert_id"] == alert_id
-                too_fast = bool(active and share.get("jpeg")
-                                and time.time() - share["updated"] < 0.2)
+                if share and time.time() - share["updated"] > 12:
+                    LIVE_SHARES.pop(identity["email"], None)
+                    share = None
+                mode = share.get("mode", "sos") if share else None
+                alert_id = share.get("alert_id") if share else None
+            if not share:
+                self.reply(409, {"error": "La transmisión ya no está activa"})
+                return
+            if mode == "sos":
+                if (not alert_id or requested_alert_id != alert_id):
+                    self.reply(409, {"error": "La transmisión de ayuda ya no está activa"})
+                    return
+                with closing(sqlite3.connect(DB)) as db:
+                    active_alert = db.execute("""
+                        SELECT 1 FROM alerts
+                        WHERE id=? AND owner_email=? AND kind='panico'
+                    """, (alert_id, identity["email"])).fetchone()
+                if not active_alert:
+                    with LIVE_SHARES_LOCK:
+                        if LIVE_SHARES.get(identity["email"]) is share:
+                            LIVE_SHARES.pop(identity["email"], None)
+                    self.reply(409, {"error": "La alerta de ayuda ya no está disponible"})
+                    return
+            elif mode != "continuous" or requested_alert_id:
+                self.reply(409, {"error": "La transmisión ya no está activa"})
+                return
+            with LIVE_SHARES_LOCK:
+                current_share = LIVE_SHARES.get(identity["email"])
+                active = current_share is share
+                too_fast = bool(active and current_share.get("jpeg")
+                                and time.time() - current_share["updated"] < 0.2)
                 if active and not too_fast:
                     share["jpeg"] = jpeg
                     share["updated"] = time.time()
             if not active:
-                self.reply(409, {"error": "La transmisión de ayuda ya no está activa"})
+                self.reply(409, {"error": "La transmisión ya no está activa"})
                 return
             if too_fast:
                 self.reply(429, {"error": "La transmisión está limitada a cinco cuadros por segundo"})
