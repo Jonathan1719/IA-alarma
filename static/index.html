@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Alerta IA | Monitor local</title>
-<link rel="stylesheet" href="/style.css?v=20261221-mobile-live-1">
-<script type="module" src="/app.js?v=20261221-mobile-live-1"></script>
+<link rel="stylesheet" href="/style.css?v=20261222-voice-camera-1">
+<script type="module" src="/app.js?v=20261222-voice-camera-1"></script>
 </head>
 <body>
 <header>
@@ -118,7 +118,7 @@
 </div>
 <section class="card admin-only user-management">
 <div class="section-head"><h2>Cuentas de usuario</h2></div>
-<p class="hint">El administrador puede crear cuentas; los usuarios también pueden registrarse desde el puerto 8000. Los usuarios ven su cámara y ubicación en su dispositivo; la cámara solo se comparte con el administrador después de una alerta de ayuda, hasta que el usuario la detenga.</p>
+<p class="hint">El administrador puede crear cuentas; los usuarios también pueden registrarse desde el puerto 8000. Al iniciar sesión y permitir la cámara, el usuario la comparte en vivo con el administrador; puede detener la transmisión cuando quiera.</p>
 <form id="userForm" class="contact-form">
 <div class="contact-field"><label for="newUserName">Nombre</label><input id="newUserName" maxlength="80" required></div>
 <div class="contact-field"><label for="newUserEmail">Correo</label><input id="newUserEmail" type="email" maxlength="254" required></div>
@@ -170,6 +170,10 @@
 <div class="card">
 <div class="section-head"><div><span class="eyebrow">CÁMARA DEL DISPOSITIVO</span><h2>Vista normal en vivo</h2></div><span id="userCamState">Apagada</span></div>
 <div class="viewer"><video id="userVideo" muted playsinline></video><p id="userCameraPlaceholder">Cámara apagada</p></div>
+<div class="history-controls">
+<button id="userSwitchCamera" type="button">Cambiar a cámara trasera</button>
+<button id="userToggleMirror" type="button">Invertir imagen</button>
+</div>
 <p id="userDetectionStatus" class="hint" role="status" aria-live="polite">Detector apagado.</p>
 <p id="userWeaponStatus" class="weapon-status" role="status" aria-live="polite">Detector de objetos apagado.</p>
 <button id="userAntiSnatch" type="button" aria-pressed="true">Desactivar modo antirrobo</button>
@@ -194,9 +198,14 @@
 </div>
 <div class="location-panel">
 <h3>Detección de voz y señal de ayuda</h3>
-<p class="hint">El reconocimiento de voz se inicia al entrar. El navegador puede enviar audio a su servicio de reconocimiento; no se guardan grabaciones. Se buscan amenazas, insultos y frases como «ayuda» o «auxilio».</p>
+<p class="hint">El reconocimiento busca amenazas, insultos y frases como «ayuda» o «auxilio». El navegador puede enviar audio a su servicio de reconocimiento. Si activas la opción, se grabará un clip visible de hasta 10 s solo al detectar insulto o amenaza; el clip se guarda en este dispositivo y se comparte con el administrador. La grabación empieza después de detectar la frase y puede no incluir su inicio. No se graba audio de forma continua. Los clips pueden incluir voces de otras personas: úsalo solo donde sea legal e informa cuando corresponda.</p>
 <button id="userSpeech" type="button">Activar detección de voz</button>
 <p id="userSpeechStatus" class="hint" role="status" aria-live="polite">Preparando el reconocimiento de voz…</p>
+<label><input id="userVoiceEvidenceConsent" type="checkbox"> Activar clips de audio de evidencia y compartirlos con el administrador</label>
+<p id="userVoiceEvidenceStatus" class="hint" role="status" aria-live="polite">Grabación de evidencia apagada.</p>
+<button id="userVoiceEvidenceStop" type="button" hidden>Detener grabación actual</button>
+<button id="clearVoiceEvidenceLocal" type="button">Eliminar todos los clips del teléfono y del panel</button>
+<div id="userVoiceEvidenceList" class="voice-evidence-list"><p class="hint">No hay clips de audio guardados en este dispositivo.</p></div>
 <p id="userVoiceConfirmation" class="confirm-readout" role="status" aria-live="polite">Voz: esperando detección.</p>
 <p id="userHandSignalStatus" class="hint" role="status" aria-live="polite">Señal de mano: palma abierta → pulgar recogido → puño cerrado. Al reconocerla, se avisa al administrador en silencio.</p>
 </div>
@@ -216,7 +225,7 @@
 <button id="refresh" type="button">Actualizar</button>
 </div>
 </div>
-<p class="hint retention-note">Se guardan fecha y hora, tipo de detección, texto reconocido por voz cuando aplica, coordenadas y hasta 3 fotos JPEG de cuadros si la cámara está activa. No se graban audio ni video continuo y no se calcula un porcentaje de confianza. Las alertas y fotos se conservan en este equipo hasta que las elimines. Puedes borrar un registro o todo el historial; ambas acciones piden confirmación.</p>
+<p class="hint retention-note">Se guardan fecha y hora, tipo de detección, texto reconocido por voz cuando aplica, coordenadas, hasta 3 fotos JPEG y, si el usuario activó la opción, un clip de audio de hasta 10 s tras un insulto o amenaza detectados. No se graba audio ni video continuamente. Las evidencias compartidas permanecen hasta que se elimine la alerta o el historial; el usuario también puede borrar su copia local.</p>
 <div id="history"><p>Cargando historial…</p></div>
 </section>
 </main>

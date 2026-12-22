@@ -28,6 +28,10 @@ let currentRole;
 let currentEmail;
 let whatsappRecipient;
 let camera, microphone, audioContext, detector, detectorPromise, cameraRun = 0;
+let cameraFacing = 'user', mirrorUserCamera = false, cameraSwitching = false;
+let voiceEvidenceStream, voiceEvidenceRecorder, voiceEvidenceTimer;
+let voiceEvidenceEnabled = false, voiceEvidenceCapturePromise;
+const voiceEvidenceObjectUrls = new Set();
 let cameraStarting = false, microphoneStarting = false, microphoneRun = 0;
 let sensorsRun = 0;
 let tracks = [], handLandmarks = [], weaponDetections = [], busy = false, pending;
@@ -554,8 +558,8 @@ async function loadSession() {
         ? 'Panel de administración'
         : 'Mi seguridad';
       byId('dashboardIntro').textContent = isAdmin
-        ? 'Seguimiento local, alertas, cámaras compartidas por SOS y mensajes directos de usuarios.'
-        : 'Tu cámara y ubicación se muestran aquí. Al pedir ayuda, el administrador recibe la alerta y puede ver la cámara mientras compartes; también puedes escribirle por el chat.';
+        ? 'Seguimiento local, alertas, cámaras de usuarios conectados y mensajes directos.'
+        : 'Tu cámara y ubicación se muestran aquí. Al permitir la cámara, se comparte en vivo con el administrador mientras estés conectado; puedes detenerla cuando quieras.';
       byId('alertRecipient').hidden = !isAdmin;
       byId('mic').hidden = !isAdmin;
       byId('speech').hidden = !isAdmin;
@@ -592,6 +596,16 @@ async function loadSession() {
         startUserChatPolling();
         await enableCamera();
         startSpeechRecognition();
+        const voiceEvidenceSaved = localStorage.getItem(voiceEvidencePreferenceKey()) === 'true';
+        byId('userVoiceEvidenceConsent').checked = voiceEvidenceSaved;
+        void renderLocalVoiceEvidence();
+        if (voiceEvidenceSaved) {
+          void enableVoiceEvidence().catch(error => {
+            byId('userVoiceEvidenceConsent').checked = false;
+            byId('userVoiceEvidenceStatus').textContent =
+              `No se pudo activar la grabación de evidencia: ${error.message || 'error'}.`;
+          });
+        }
         updateMap();
       }
     } else {
@@ -665,6 +679,7 @@ byId('logout').onclick = async () => {
   clearInterval(adminSignalsTimer);
   clearInterval(adminLiveTimer);
   clearInterval(chatPollingTimer);
+  if (currentRole === 'user') await stopVoiceEvidence();
   if (liveShareAlertId || liveShareContinuous || liveShareStarting) {
     void stopLiveSharing(false);
   }
@@ -685,6 +700,7 @@ function disableCamera() {
   cameraRun++;
   clearTrackingAlert();
   video.removeEventListener('resize', syncOverlaySize);
+  cameraSwitching = false;
   if (currentRole === 'user') {
     if (liveShareAlertId || liveShareContinuous || liveShareStarting) {
       void stopLiveSharing(true, 'Cámara detenida; ya no se comparte con el administrador.');
@@ -772,7 +788,7 @@ async function enableCamera() {
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        video: {facingMode: {ideal: 'user'}, width: {ideal: 960}},
+        video: {facingMode: {ideal: cameraFacing}, width: {ideal: 960}},
         audio: false,
       });
     } catch (error) {
@@ -787,8 +803,11 @@ async function enableCamera() {
       return;
     }
     camera = stream;
+    if (currentRole === 'user') {
+      cameraFacing = stream.getVideoTracks()[0].getSettings?.().facingMode || cameraFacing;
+    }
     camera.getVideoTracks()[0].addEventListener('ended', () => {
-      if (run === cameraRun) disableCamera();
+      if (run === cameraRun && camera === stream) disableCamera();
     });
     if (currentRole === 'admin') {
       video.srcObject = camera;
@@ -811,6 +830,7 @@ async function enableCamera() {
         'Detector local OWLv2: si no está en caché, el primer análisis descargará el modelo (~620 MB).';
     } else {
       syncOverlaySize(userVideo);
+      updateUserCameraModeButtons();
       byId('userCameraPlaceholder').hidden = true;
       byId('userDetectionStatus').textContent =
         'Cargando seguimiento corporal y detector de armas…';
@@ -865,6 +885,84 @@ async function enableCamera() {
   }
 }
 
+function updateUserCameraModeButtons() {
+  byId('userSwitchCamera').textContent = cameraFacing === 'user'
+    ? 'Cambiar a cámara trasera'
+    : 'Cambiar a cámara frontal';
+  byId('userToggleMirror').textContent = mirrorUserCamera
+    ? 'Mostrar imagen normal'
+    : 'Invertir imagen';
+  userVideo.classList.toggle('mirrored', mirrorUserCamera);
+}
+
+async function switchUserCamera() {
+  if (currentRole !== 'user' || !camera || cameraSwitching) return;
+  const previousFacing = cameraFacing;
+  const nextFacing = previousFacing === 'user' ? 'environment' : 'user';
+  const previousStream = camera;
+  const run = cameraRun;
+  cameraSwitching = true;
+  camera = undefined;
+  userVideo.srcObject = null;
+  previousStream.getTracks().forEach(track => track.stop());
+  try {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {facingMode: {exact: nextFacing}, width: {ideal: 960}},
+        audio: false,
+      });
+    } catch (error) {
+      if (!['OverconstrainedError', 'NotFoundError'].includes(error.name)) throw error;
+      stream = await navigator.mediaDevices.getUserMedia({video: true, audio: false});
+    }
+    if (run !== cameraRun || currentRole !== 'user') {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    userVideo.srcObject = stream;
+    await userVideo.play();
+    camera = stream;
+    const actualFacing = stream.getVideoTracks()[0].getSettings?.().facingMode;
+    cameraFacing = actualFacing || nextFacing;
+    stream.getVideoTracks()[0].addEventListener('ended', () => {
+      if (run === cameraRun && camera === stream) disableCamera();
+    });
+    syncOverlaySize(userVideo);
+    updateUserCameraModeButtons();
+    byId('userCamState').textContent = 'En vivo';
+  } catch (error) {
+    if (run === cameraRun && currentRole === 'user') {
+      try {
+        const restored = await navigator.mediaDevices.getUserMedia({
+          video: {facingMode: {ideal: previousFacing}, width: {ideal: 960}},
+          audio: false,
+        });
+        if (run === cameraRun && currentRole === 'user') {
+          camera = restored;
+          userVideo.srcObject = restored;
+          await userVideo.play();
+          restored.getVideoTracks()[0].addEventListener('ended', () => {
+            if (run === cameraRun && camera === restored) disableCamera();
+          });
+          syncOverlaySize(userVideo);
+          updateUserCameraModeButtons();
+        } else {
+          restored.getTracks().forEach(track => track.stop());
+        }
+      } catch (restoreError) {
+        disableCamera();
+        byId('userCameraPlaceholder').textContent =
+          `No se pudo reabrir la cámara: ${restoreError.message || 'error del dispositivo'}`;
+      }
+      byId('userLiveStatus').textContent =
+        `No se pudo cambiar de cámara: ${error.message || 'cámara no disponible'}.`;
+    }
+  } finally {
+    cameraSwitching = false;
+  }
+}
+
 async function loadDetection(run) {
   try {
     detectorPromise ??= Promise.race([
@@ -896,6 +994,11 @@ async function loadDetection(run) {
 byId('camera').onclick = () => {
   if (camera) disableCamera();
   else enableCamera();
+};
+byId('userSwitchCamera').onclick = () => void switchUserCamera();
+byId('userToggleMirror').onclick = () => {
+  mirrorUserCamera = !mirrorUserCamera;
+  updateUserCameraModeButtons();
 };
 
 async function requestWeaponDetections(run, poseTracks) {
@@ -1134,6 +1237,325 @@ function registerHelpRequest(source, details, silent = false) {
   if (!busy && !pending) createAlert('panico', details);
 }
 
+function voiceEvidencePreferenceKey() {
+  return `alerta-voice-evidence-enabled:${currentEmail}`;
+}
+
+function openVoiceEvidenceStore() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('alerta-voice-evidence', 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore('clips', {keyPath: 'alertId'});
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('No se pudo abrir el almacenamiento local.'));
+  });
+}
+
+async function saveLocalVoiceEvidence(alertId, blob) {
+  const db = await openVoiceEvidenceStore();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction('clips', 'readwrite');
+    transaction.objectStore('clips').put({
+      alertId,
+      created: new Date().toISOString(),
+      blob,
+    });
+    transaction.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      db.close();
+      reject(transaction.error || new Error('No se pudo guardar el audio en este teléfono.'));
+    };
+  });
+}
+
+async function readLocalVoiceEvidence() {
+  const db = await openVoiceEvidenceStore();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction('clips', 'readonly').objectStore('clips').getAll();
+    request.onsuccess = () => {
+      db.close();
+      resolve(request.result.sort((left, right) => right.created.localeCompare(left.created)));
+    };
+    request.onerror = () => {
+      db.close();
+      reject(request.error || new Error('No se pudieron leer los audios guardados.'));
+    };
+  });
+}
+
+async function deleteLocalVoiceEvidence(alertId) {
+  const db = await openVoiceEvidenceStore();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction('clips', 'readwrite');
+    transaction.objectStore('clips').delete(alertId);
+    transaction.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      db.close();
+      reject(transaction.error || new Error('No se pudo borrar el audio local.'));
+    };
+  });
+}
+
+async function clearLocalVoiceEvidence() {
+  const db = await openVoiceEvidenceStore();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction('clips', 'readwrite');
+    transaction.objectStore('clips').clear();
+    transaction.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      db.close();
+      reject(transaction.error || new Error('No se pudieron borrar los audios locales.'));
+    };
+  });
+}
+
+async function renderLocalVoiceEvidence() {
+  const container = byId('userVoiceEvidenceList');
+  for (const url of voiceEvidenceObjectUrls) URL.revokeObjectURL(url);
+  voiceEvidenceObjectUrls.clear();
+  try {
+    const clips = await readLocalVoiceEvidence();
+    container.replaceChildren();
+    for (const clip of clips) {
+      const item = element('article');
+      item.append(element('p', new Date(clip.created).toLocaleString('es-EC'), 'meta'));
+      const audio = element('audio');
+      audio.controls = true;
+      audio.preload = 'none';
+      audio.src = URL.createObjectURL(clip.blob);
+      voiceEvidenceObjectUrls.add(audio.src);
+      const remove = element('button', 'Eliminar clip del teléfono y del panel');
+      remove.type = 'button';
+      remove.onclick = () => void deleteVoiceEvidence(clip.alertId);
+      item.append(audio, remove);
+      container.append(item);
+    }
+    if (!clips.length) {
+      container.append(element('p', 'No hay clips de audio guardados en este dispositivo.', 'hint'));
+    }
+  } catch (error) {
+    container.replaceChildren(element(
+      'p',
+      `No se pudo leer el almacenamiento local: ${error.message || 'error'}.`,
+      'hint',
+    ));
+  }
+}
+
+async function parseJsonResponse(response) {
+  const text = await response.text();
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`El servidor respondió HTTP ${response.status} sin JSON válido.`);
+  }
+}
+
+async function enableVoiceEvidence() {
+  if (currentRole !== 'user') return;
+  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Este navegador no permite grabar clips de audio.');
+  }
+  if (!voiceEvidenceStream) {
+    byId('userVoiceEvidenceStatus').textContent =
+      'Solicitando permiso del micrófono para grabar clips de evidencia.';
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {echoCancellation: true, noiseSuppression: true},
+      video: false,
+    });
+    voiceEvidenceStream = stream;
+    stream.getAudioTracks()[0].addEventListener('ended', () => {
+      if (voiceEvidenceStream !== stream) return;
+      voiceEvidenceStream = undefined;
+      voiceEvidenceEnabled = false;
+      byId('userVoiceEvidenceConsent').checked = false;
+      let preferenceError;
+      try {
+        localStorage.removeItem(voiceEvidencePreferenceKey());
+      } catch (error) {
+        preferenceError = error;
+      }
+      byId('userVoiceEvidenceStatus').textContent =
+        preferenceError
+          ? `Se perdió el acceso al micrófono y no se pudo borrar la preferencia: ${preferenceError.message || 'error'}.`
+          : 'Se perdió el acceso al micrófono; no se grabarán clips.';
+    }, {once: true});
+  }
+  try {
+    localStorage.setItem(voiceEvidencePreferenceKey(), 'true');
+  } catch (error) {
+    const stream = voiceEvidenceStream;
+    voiceEvidenceStream = undefined;
+    stream?.getTracks().forEach(track => track.stop());
+    throw new Error(`No se pudo guardar tu preferencia de privacidad: ${error.message || 'error'}`);
+  }
+  voiceEvidenceEnabled = true;
+  byId('userVoiceEvidenceConsent').checked = true;
+  byId('userVoiceEvidenceStatus').textContent =
+    'Activado: solo se graba un clip visible de hasta 10 s tras un insulto o amenaza detectados.';
+}
+
+async function stopVoiceEvidence(clearPreference = false) {
+  voiceEvidenceEnabled = false;
+  let preferenceError;
+  if (clearPreference) {
+    try {
+      localStorage.removeItem(voiceEvidencePreferenceKey());
+    } catch (error) {
+      preferenceError = error;
+    }
+  }
+  if (voiceEvidenceTimer) clearTimeout(voiceEvidenceTimer);
+  voiceEvidenceTimer = undefined;
+  if (voiceEvidenceRecorder?.state === 'recording') voiceEvidenceRecorder.stop();
+  if (voiceEvidenceCapturePromise) {
+    try {
+      await voiceEvidenceCapturePromise;
+    } catch (error) {
+      byId('userVoiceEvidenceStatus').textContent =
+        `No se pudo terminar el clip: ${error.message || 'error'}.`;
+    }
+  }
+  const stream = voiceEvidenceStream;
+  voiceEvidenceStream = undefined;
+  stream?.getTracks().forEach(track => track.stop());
+  byId('userVoiceEvidenceConsent').checked = false;
+  byId('userVoiceEvidenceStop').hidden = true;
+  if (preferenceError) throw preferenceError;
+}
+
+async function captureVoiceEvidence(alertId, alertPromise) {
+  if (currentRole !== 'user' || !voiceEvidenceEnabled || !voiceEvidenceStream) return;
+  if (voiceEvidenceRecorder?.state === 'recording') {
+    byId('userVoiceEvidenceStatus').textContent =
+      'Ya se está grabando un clip de evidencia.';
+    return;
+  }
+  let localSaved = false;
+  try {
+    const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+      .find(type => MediaRecorder.isTypeSupported?.(type) === true);
+    const recorder = mimeType
+      ? new MediaRecorder(voiceEvidenceStream, {mimeType})
+      : new MediaRecorder(voiceEvidenceStream);
+    const chunks = [];
+    const finished = new Promise((resolve, reject) => {
+      recorder.ondataavailable = event => {
+        if (event.data.size) chunks.push(event.data);
+      };
+      recorder.onstop = () => resolve(new Blob(chunks, {
+        type: recorder.mimeType || 'audio/webm',
+      }));
+      recorder.onerror = event => reject(event.error || new Error('Falló la grabación.'));
+    });
+    voiceEvidenceRecorder = recorder;
+    recorder.start(250);
+    byId('userVoiceEvidenceStop').hidden = false;
+    byId('userVoiceEvidenceStatus').classList.add('voice-evidence-recording');
+    byId('userVoiceEvidenceStatus').textContent =
+      'Grabando clip de evidencia (máximo 10 s). Puedes detenerlo antes.';
+    voiceEvidenceTimer = setTimeout(() => {
+      if (recorder.state === 'recording') recorder.stop();
+    }, 10_000);
+    const blob = await finished;
+    if (voiceEvidenceTimer) clearTimeout(voiceEvidenceTimer);
+    voiceEvidenceTimer = undefined;
+    voiceEvidenceRecorder = undefined;
+    byId('userVoiceEvidenceStop').hidden = true;
+    byId('userVoiceEvidenceStatus').classList.remove('voice-evidence-recording');
+    if (!blob.size) throw new Error('La grabación no produjo audio.');
+    try {
+      await saveLocalVoiceEvidence(alertId, blob);
+      localSaved = true;
+      await renderLocalVoiceEvidence();
+    } catch (error) {
+      byId('userVoiceEvidenceStatus').textContent =
+        `No se pudo guardar la copia del teléfono: ${error.message || 'error'}.`;
+    }
+    const savedAlertId = await alertPromise;
+    if (!savedAlertId) {
+      byId('userVoiceEvidenceStatus').textContent =
+        localSaved
+          ? 'Clip guardado en este teléfono; la alerta no se guardó, por lo que no se compartió.'
+          : 'La alerta no se guardó y tampoco se pudo guardar el clip localmente.';
+      return;
+    }
+    if (blob.size > 1_500_000) {
+      throw new Error('El clip excede el límite de 1.5 MB y no se compartió.');
+    }
+    const response = await fetch(`/api/alert-audio?alert_id=${encodeURIComponent(alertId)}`, {
+      method: 'POST',
+      headers: {'Content-Type': blob.type || 'audio/webm'},
+      body: blob,
+      signal: AbortSignal.timeout(15000),
+    });
+    const result = await parseJsonResponse(response);
+    if (!response.ok) throw new Error(result.error || `Error HTTP ${response.status}`);
+    byId('userVoiceEvidenceStatus').textContent = localSaved
+      ? 'Clip guardado en este teléfono y compartido con el administrador.'
+      : 'Clip compartido con el administrador; no se pudo guardar la copia local.';
+  } catch (error) {
+    byId('userVoiceEvidenceStop').hidden = true;
+    byId('userVoiceEvidenceStatus').classList.remove('voice-evidence-recording');
+    byId('userVoiceEvidenceStatus').textContent =
+      localSaved
+        ? `Clip guardado en este teléfono, pero no se pudo compartir: ${error.message || 'error'}.`
+        : `No se pudo completar el clip de evidencia: ${error.message || 'error'}.`;
+  } finally {
+    if (voiceEvidenceRecorder?.state !== 'recording') voiceEvidenceRecorder = undefined;
+    if (voiceEvidenceTimer) clearTimeout(voiceEvidenceTimer);
+    voiceEvidenceTimer = undefined;
+  }
+}
+
+function startVoiceEvidenceRecording(alertId, alertPromise) {
+  if (currentRole !== 'user' || !voiceEvidenceEnabled) return;
+  const task = captureVoiceEvidence(alertId, alertPromise);
+  voiceEvidenceCapturePromise = task;
+  const clearTask = () => {
+    if (voiceEvidenceCapturePromise === task) voiceEvidenceCapturePromise = undefined;
+  };
+  task.then(clearTask, clearTask);
+}
+
+async function deleteVoiceEvidence(alertId, confirmDeletion = true) {
+  if (confirmDeletion && !window.confirm(
+    '¿Eliminar este clip del teléfono y del panel del administrador? Esta acción no se puede deshacer.',
+  )) return;
+  let serverError;
+  try {
+    const response = await fetch(`/api/alert-audio/${encodeURIComponent(alertId)}`, {
+      method: 'DELETE',
+    });
+    const result = await parseJsonResponse(response);
+    if (!response.ok) throw new Error(result.error || `Error HTTP ${response.status}`);
+  } catch (error) {
+    serverError = error;
+  }
+  try {
+    await deleteLocalVoiceEvidence(alertId);
+    await renderLocalVoiceEvidence();
+    byId('userVoiceEvidenceStatus').textContent = serverError
+      ? `Se borró la copia del teléfono, pero no se pudo confirmar el borrado del servidor: ${serverError.message || 'error'}.`
+      : 'Clip eliminado del teléfono y del panel del administrador.';
+    return !serverError;
+  } catch (error) {
+    byId('userVoiceEvidenceStatus').textContent =
+      `No se pudo borrar la copia local: ${error.message || 'error'}.`;
+    return false;
+  }
+}
+
 function startSpeechRecognition() {
   if (speechEnabled) return;
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1185,10 +1607,13 @@ function startSpeechRecognition() {
         signalAutomaticThreat('Posible insulto detectado por reconocimiento de voz; verifica la situación.');
         if (!busy && !pending && now - lastVoiceThreat > 20000) {
           lastVoiceThreat = now;
-          createAlert(
+          const alertId = crypto.randomUUID();
+          const alertPromise = createAlert(
             currentRole === 'admin' ? 'amenaza' : 'panico',
             `Posible insulto detectado por voz: ${transcript}`,
+            alertId,
           );
+          startVoiceEvidenceRecording(alertId, alertPromise);
         }
         continue;
       }
@@ -1210,7 +1635,13 @@ function startSpeechRecognition() {
         signalAutomaticThreat('Alarma activada automáticamente por amenaza verbal detectada.');
         if (!busy && !pending && now - lastVoiceThreat > 20000) {
           lastVoiceThreat = now;
-          createAlert(currentRole === 'admin' ? 'amenaza' : 'panico', transcript);
+          const alertId = crypto.randomUUID();
+          const alertPromise = createAlert(
+            currentRole === 'admin' ? 'amenaza' : 'panico',
+            transcript,
+            alertId,
+          );
+          startVoiceEvidenceRecording(alertId, alertPromise);
         }
       }
     }
@@ -1269,6 +1700,49 @@ function toggleSpeechRecognition() {
 
 byId('speech').onclick = toggleSpeechRecognition;
 byId('userSpeech').onclick = toggleSpeechRecognition;
+byId('userVoiceEvidenceConsent').onchange = event => {
+  if (event.target.checked) {
+    void enableVoiceEvidence().catch(error => {
+      event.target.checked = false;
+      byId('userVoiceEvidenceStatus').textContent =
+        `No se pudo activar la grabación: ${error.message || 'error'}.`;
+    });
+  } else {
+    void stopVoiceEvidence(true).then(() => {
+      byId('userVoiceEvidenceStatus').textContent = 'Grabación de evidencia apagada.';
+    }).catch(error => {
+      byId('userVoiceEvidenceStatus').textContent =
+        `Se apagó la grabación, pero no se pudo guardar la preferencia: ${error.message || 'error'}.`;
+    });
+  }
+};
+byId('userVoiceEvidenceStop').onclick = () => {
+  if (voiceEvidenceRecorder?.state === 'recording') voiceEvidenceRecorder.stop();
+};
+byId('clearVoiceEvidenceLocal').onclick = async () => {
+  if (!window.confirm(
+    '¿Eliminar todos los clips guardados en este teléfono y en el panel admin? Esta acción no se puede deshacer.',
+  )) return;
+  let serverResult;
+  let serverError;
+  try {
+    const response = await fetch('/api/alert-audio', { method: 'DELETE' });
+    serverResult = await parseJsonResponse(response);
+    if (!response.ok) throw new Error(serverResult.error || `Error HTTP ${response.status}`);
+  } catch (error) {
+    serverError = error;
+  }
+  try {
+    await clearLocalVoiceEvidence();
+    await renderLocalVoiceEvidence();
+    byId('userVoiceEvidenceStatus').textContent = serverError
+      ? `Se borraron los clips del teléfono, pero no se pudo confirmar el borrado del servidor: ${serverError.message || 'error'}.`
+      : `Se borraron ${serverResult.deleted} clips del servidor y los clips guardados en este teléfono.`;
+  } catch (error) {
+    byId('userVoiceEvidenceStatus').textContent =
+      `No se pudieron borrar todos los clips del teléfono: ${error.message || 'error'}.`;
+  }
+};
 
 byId('mic').onclick = () => {
   if (microphone) {
@@ -1762,16 +2236,20 @@ function snapshot() {
   capture.height = Math.round(capture.width * source.videoHeight / source.videoWidth);
   const ctx = capture.getContext('2d');
   if (currentRole === 'user') {
-    ctx.translate(capture.width, 0);
-    ctx.scale(-1, 1);
+    if (mirrorUserCamera) {
+      ctx.translate(capture.width, 0);
+      ctx.scale(-1, 1);
+    }
     ctx.drawImage(source, 0, 0, capture.width, capture.height);
     return capture.toDataURL('image/jpeg', 0.78).split(',')[1];
   }
   paint.clearRect(0, 0, overlay.width, overlay.height);
   drawPose(paint, tracks);
   drawHands(paint, handLandmarks, debugHands, false);
-  ctx.translate(capture.width, 0);
-  ctx.scale(-1, 1);
+  if (mirrorUserCamera) {
+    ctx.translate(capture.width, 0);
+    ctx.scale(-1, 1);
+  }
   ctx.drawImage(video, 0, 0, capture.width, capture.height);
   ctx.drawImage(overlay, 0, 0, capture.width, capture.height);
   return capture.toDataURL('image/jpeg', 0.78).split(',')[1];
@@ -1799,7 +2277,8 @@ async function liveFrameBlob() {
 }
 
 async function uploadLiveFrame(run) {
-  if (run !== liveShareRun || (!liveShareAlertId && !liveShareContinuous) || liveFrameBusy) return;
+  if (run !== liveShareRun || (!liveShareAlertId && !liveShareContinuous)
+      || cameraSwitching || liveFrameBusy) return;
   liveFrameBusy = true;
   try {
     const blob = await liveFrameBlob();
@@ -1821,12 +2300,12 @@ async function uploadLiveFrame(run) {
     );
     if (run !== liveShareRun) return;
     if (!response.ok) {
-      const result = await response.json();
+      const result = await parseJsonResponse(response);
       if ([401, 403, 409].includes(response.status)) {
         void stopLiveSharing(false, result.error || 'La cámara compartida ya no está activa.');
         return;
       }
-      throw new Error(result.error || 'No se pudo transmitir el cuadro');
+      throw new Error(result.error || `No se pudo transmitir el cuadro (HTTP ${response.status}).`);
     }
     byId('userLiveStatus').textContent =
       'Cámara compartida en vivo con el administrador, con articulaciones del cuerpo y manos. Puedes detenerla en cualquier momento.';
@@ -1851,6 +2330,7 @@ function startLiveFrameLoop() {
 
 async function startContinuousLiveSharing() {
   if (currentRole !== 'user' || liveShareAlertId || liveShareContinuous || liveShareStarting) return;
+  if (cameraSwitching) return;
   if (!camera || userVideo.readyState < 2) {
     byId('userStartLiveShare').hidden = false;
     byId('userLiveStatus').textContent =
@@ -1869,8 +2349,11 @@ async function startContinuousLiveSharing() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({mode: 'continuous'}),
     });
-    const result = await response.json();
+    const result = await parseJsonResponse(response);
     if (!response.ok) throw new Error(result.error || 'No se pudo compartir la cámara');
+    if (result.active !== true) {
+      throw new Error(`El servidor no confirmó la transmisión (HTTP ${response.status}).`);
+    }
     if (startRun !== liveShareStartRun || currentRole !== 'user') {
       await fetch('/api/live-share', {method: 'DELETE'});
       return;
@@ -2012,14 +2495,13 @@ async function save() {
   }
 }
 
-async function createAlert(kind, details = '') {
+async function createAlert(kind, details = '', id = crypto.randomUUID()) {
   if (busy || pending) return;
   details = details.slice(0, 250);
   busy = true;
   updateButtons();
   const alertStatus = currentRole === 'user' ? byId('userStatus') : status;
   alertStatus.textContent = 'Preparando alerta y ubicación…';
-  const id = crypto.randomUUID();
   const location = position();
   const photos = [];
   try {
@@ -2037,6 +2519,7 @@ async function createAlert(kind, details = '') {
     const address = byId('address').value.trim() || 'Ubicación no disponible';
     pending = {id, kind, address, details, photos, ...locationResult};
     await save();
+    return id;
   } catch {
     alertStatus.textContent = pending
       ? 'Guardado sin confirmar. El administrador puede revisar el historial.'
@@ -2053,6 +2536,7 @@ async function createAlert(kind, details = '') {
         'Alerta guardada localmente, pero no se pudo confirmar su registro o notificación. Puedes abrir WhatsApp y confirmar Enviar:',
       );
     }
+    return null;
   } finally {
     busy = false;
     updateButtons();
@@ -2113,6 +2597,13 @@ async function refresh() {
           row.kind === 'amenaza' ? 'Texto reconocido: ' + row.details : 'Detalle: ' + row.details,
         ));
       }
+      if (row.has_audio) {
+        const audio = element('audio');
+        audio.controls = true;
+        audio.preload = 'none';
+        audio.src = `/api/alert-audio/${encodeURIComponent(row.id)}`;
+        item.append(element('p', 'Audio de evidencia', 'meta'), audio);
+      }
       if (row.lat !== null) {
         const link = element('a', 'Ver ubicación en el mapa');
         link.href = 'https://www.google.com/maps?q=' + row.lat + ',' + row.lon;
@@ -2133,7 +2624,7 @@ async function refresh() {
         gallery.append(link);
       }
       item.append(gallery);
-      const remove = element('button', 'Eliminar alerta y fotos', 'delete-photos danger');
+      const remove = element('button', 'Eliminar alerta, fotos y audio', 'delete-photos danger');
       remove.type = 'button';
       remove.onclick = () => deleteAlert(row.id);
       item.append(remove);
@@ -2360,8 +2851,10 @@ async function refreshAdminLiveFeed() {
   adminLiveBusy = true;
   try {
     const response = await fetch('/api/live-feed', {cache: 'no-store'});
-    const feeds = await response.json();
-    if (!response.ok) throw new Error(feeds.error || 'Transmisiones no disponibles');
+    const feeds = await parseJsonResponse(response);
+    if (!response.ok) {
+      throw new Error(feeds.error || `Error HTTP ${response.status} consultando transmisiones.`);
+    }
     byId('liveFeedStatus').textContent = feeds.length
       ? `${feeds.length} cámara${feeds.length === 1 ? '' : 's'} en vivo`
       : 'Sin transmisiones activas';
@@ -2415,8 +2908,9 @@ async function refreshAdminLiveFeed() {
         'hint',
       ));
     }
-  } catch {
-    byId('liveFeedStatus').textContent = 'No se pudo consultar la cámara compartida.';
+  } catch (error) {
+    byId('liveFeedStatus').textContent =
+      `No se pudo consultar la cámara compartida: ${error.message || 'error del servidor'}.`;
   } finally {
     adminLiveBusy = false;
   }
@@ -2468,8 +2962,8 @@ for (const button of document.querySelectorAll('[data-admin-chat-status]')) {
 async function deleteAlert(alertId) {
   const allAlerts = !alertId;
   const confirmed = confirm(allAlerts
-    ? '¿Eliminar todo el historial? Se borrarán todas las amenazas, agresiones y sus fotos. Esta acción no se puede deshacer.'
-    : '¿Eliminar esta alerta y todas sus fotos? Esta acción no se puede deshacer.');
+    ? '¿Eliminar todo el historial? Se borrarán todas las alertas, fotos y audios compartidos. Esta acción no se puede deshacer.'
+    : '¿Eliminar esta alerta, sus fotos y el audio compartido? Esta acción no se puede deshacer.');
   if (!confirmed) return;
   try {
     const response = await fetch(allAlerts ? '/api/fotos' : `/api/alertas/${alertId}`, {
@@ -2478,8 +2972,8 @@ async function deleteAlert(alertId) {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'No se pudo eliminar el historial');
     status.textContent = allAlerts
-      ? `Alertas eliminadas: ${result.deleted_alerts} · Fotos eliminadas: ${result.deleted_photos}`
-      : 'Alerta y fotos eliminadas.';
+      ? `Alertas eliminadas: ${result.deleted_alerts} · Fotos: ${result.deleted_photos} · Audios: ${result.deleted_audio}`
+      : 'Alerta, fotos y audio eliminados.';
     if (currentRole === 'admin') await refresh();
   } catch (error) {
     status.textContent = error.message || 'No se pudo eliminar el historial.';

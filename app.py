@@ -69,6 +69,10 @@ def initialize():
             alert_id TEXT NOT NULL REFERENCES alerts(id), position INTEGER NOT NULL,
             jpeg BLOB NOT NULL, PRIMARY KEY(alert_id, position)
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS alert_audio (
+            alert_id TEXT PRIMARY KEY REFERENCES alerts(id),
+            mime_type TEXT NOT NULL, audio BLOB NOT NULL, created TEXT NOT NULL
+        )""")
         db.execute("""CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY CHECK (id = 1), email TEXT NOT NULL UNIQUE,
             password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
@@ -269,6 +273,19 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get_content_type() != "image/jpeg"):
             raise ValueError("Se requiere una imagen JPEG de hasta 1 MB.")
         return self.rfile.read(size)
+
+    def read_audio_payload(self, max_size=1_500_000):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError as error:
+            raise ValueError("Tamaño de audio no válido.") from error
+        if (not 0 < size <= max_size
+                or self.headers.get_content_type() not in {"audio/webm", "audio/mp4", "audio/ogg"}):
+            raise ValueError("Se requiere un audio WebM, MP4 u Ogg de hasta 1.5 MB.")
+        payload = self.rfile.read(size)
+        if len(payload) != size:
+            raise ValueError("El clip de audio llegó incompleto.")
+        return payload
 
     def session_token(self):
         cookie = SimpleCookie()
@@ -543,6 +560,31 @@ class Handler(BaseHTTPRequestHandler):
                     share["name"] = users.get(share["email"], share["email"])
             self.reply(200, shares)
             return
+        if path.startswith("/api/alert-audio/"):
+            identity = self.session_identity()
+            if identity is None:
+                self.reply(401, {"error": "Inicia sesión para escuchar evidencias"})
+                return
+            match = re.fullmatch(r"/api/alert-audio/([0-9a-f-]{36})", path)
+            if not match:
+                self.reply(404, {"error": "Audio no encontrado"})
+                return
+            query = """
+                SELECT alert_audio.audio, alert_audio.mime_type
+                FROM alert_audio JOIN alerts ON alerts.id=alert_audio.alert_id
+                WHERE alert_audio.alert_id=?
+            """
+            params = (match.group(1),)
+            if identity["role"] != "admin":
+                query += " AND alerts.owner_email=?"
+                params += (identity["email"],)
+            with closing(sqlite3.connect(DB)) as db:
+                row = db.execute(query, params).fetchone()
+            if row:
+                self.reply(200, row[0], row[1])
+                return
+            self.reply(404, {"error": "Audio no encontrado"})
+            return
         if path != "/api/alertas" and not path.startswith("/api/foto/"):
             self.reply(404, {"error": "Recurso no encontrado"})
             return
@@ -554,7 +596,9 @@ class Handler(BaseHTTPRequestHandler):
             db.row_factory = sqlite3.Row
             if path == "/api/alertas":
                 query = """
-                    SELECT alerts.*, (SELECT COUNT(*) FROM photos WHERE alert_id = alerts.id) count
+                    SELECT alerts.*,
+                        (SELECT COUNT(*) FROM photos WHERE alert_id = alerts.id) count,
+                        EXISTS(SELECT 1 FROM alert_audio WHERE alert_id = alerts.id) has_audio
                     FROM alerts WHERE kind IN ('posible','amenaza','panico')
                 """
                 params = ()
@@ -587,6 +631,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlsplit(self.path).path
         identity = self.session_identity()
+        if path == "/api/alert-audio":
+            if identity is None or identity["role"] != "user":
+                self.reply(403, {"error": "Solo la cuenta de usuario puede enviar audio"})
+                return
+            alert_id = parse_qs(urlsplit(self.path).query).get("alert_id", [""])[0]
+            if (len(alert_id) != 36
+                    or any(char not in "0123456789abcdef-" for char in alert_id)):
+                self.reply(400, {"error": "Alerta de audio no válida"})
+                return
+            try:
+                audio = self.read_audio_payload()
+            except ValueError as error:
+                self.reply(400, {"error": str(error)})
+                return
+            created = datetime.now(timezone.utc).isoformat()
+            with closing(sqlite3.connect(DB)) as db:
+                owned = db.execute(
+                    "SELECT 1 FROM alerts WHERE id=? AND owner_email=?",
+                    (alert_id, identity["email"]),
+                ).fetchone()
+                if not owned:
+                    self.reply(404, {"error": "Alerta no encontrada"})
+                    return
+                with db:
+                    db.execute("""
+                        INSERT OR REPLACE INTO alert_audio
+                        (alert_id,mime_type,audio,created) VALUES (?,?,?,?)
+                    """, (alert_id, self.headers.get_content_type(), audio, created))
+            self.reply(201, {"stored": True})
+            return
         if path == "/api/chat/messages":
             if identity is None:
                 self.reply(401, {"error": "Inicia sesión para enviar mensajes"})
@@ -1181,6 +1255,37 @@ class Handler(BaseHTTPRequestHandler):
                 LIVE_SHARES.pop(identity["email"], None)
             self.reply(200, {"active": False})
             return
+        if path == "/api/alert-audio":
+            if identity["role"] != "user":
+                self.reply(403, {"error": "Solo la cuenta de usuario puede borrar sus audios"})
+                return
+            with closing(sqlite3.connect(DB)) as db, db:
+                deleted = db.execute("""
+                    DELETE FROM alert_audio
+                    WHERE alert_id IN (
+                        SELECT id FROM alerts WHERE owner_email=?
+                    )
+                """, (identity["email"],)).rowcount
+            self.reply(200, {"deleted": deleted})
+            return
+        audio_match = re.fullmatch(r"/api/alert-audio/([0-9a-f-]{36})", path)
+        if audio_match:
+            alert_id = audio_match.group(1)
+            with closing(sqlite3.connect(DB)) as db:
+                if identity["role"] != "admin":
+                    owned = db.execute(
+                        "SELECT 1 FROM alerts WHERE id=? AND owner_email=?",
+                        (alert_id, identity["email"]),
+                    ).fetchone()
+                    if not owned:
+                        self.reply(404, {"error": "Audio no encontrado"})
+                        return
+                with db:
+                    deleted = db.execute(
+                        "DELETE FROM alert_audio WHERE alert_id=?", (alert_id,)
+                    ).rowcount
+            self.reply(200, {"deleted": deleted > 0})
+            return
         contact_match = re.fullmatch(r"/api/emergency-contacts/([0-9a-f]{32})", path)
         if contact_match:
             if identity["role"] != "admin":
@@ -1202,10 +1307,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with closing(sqlite3.connect(DB)) as db, db:
                 deleted_photos = db.execute("DELETE FROM photos").rowcount
+                deleted_audio = db.execute("DELETE FROM alert_audio").rowcount
                 deleted_alerts = db.execute("DELETE FROM alerts").rowcount
             self.reply(200, {
                 "deleted_alerts": deleted_alerts,
                 "deleted_photos": deleted_photos,
+                "deleted_audio": deleted_audio,
             })
             return
         match = re.fullmatch(r"/api/alertas/([0-9a-f-]{36})", path)
@@ -1224,12 +1331,16 @@ class Handler(BaseHTTPRequestHandler):
                 deleted_photos = db.execute(
                     "DELETE FROM photos WHERE alert_id=?", (alert_id,)
                 ).rowcount
+                deleted_audio = db.execute(
+                    "DELETE FROM alert_audio WHERE alert_id=?", (alert_id,)
+                ).rowcount
                 deleted_alerts = db.execute(
                     "DELETE FROM alerts WHERE id=?", (alert_id,)
                 ).rowcount
             self.reply(200, {
                 "deleted_alerts": deleted_alerts,
                 "deleted_photos": deleted_photos,
+                "deleted_audio": deleted_audio,
             })
             return
         self.reply(404, {"error": "Recurso no encontrado"})
