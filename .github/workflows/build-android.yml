@@ -69,12 +69,38 @@ jobs:
       - name: Build debug APK
         working-directory: android-client
         run: |
+          set -o pipefail
           mkdir -p "$ANDROID_HOME/tools/bin"
           printf '#!/bin/sh\nexec "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$@"\n' \
             > "$ANDROID_HOME/tools/bin/sdkmanager"
           chmod +x "$ANDROID_HOME/tools/bin/sdkmanager"
           sed -i "/^android.api =/a android.sdk_path = $ANDROID_HOME" buildozer.spec
-          yes | buildozer android debug
+          yes | buildozer android debug 2>&1 | tee buildozer.log
+
+      - name: Extract build diagnostics
+        if: failure()
+        working-directory: android-client
+        run: |
+          if [ -f buildozer.log ]; then
+            sed '/# ENVIRONMENT:/,$d' buildozer.log \
+              | grep -n -B 5 -A 3 -E 'remote_debugging\.c:|error:' \
+              > compiler-diagnostics.txt || true
+            if [ ! -s compiler-diagnostics.txt ]; then
+              sed '/# ENVIRONMENT:/,$d' buildozer.log \
+                | grep -n -B 5 -A 3 -E 'Error|failed|not found' \
+                | tail -n 100 > compiler-diagnostics.txt || true
+            fi
+          else
+            printf 'Build log was not created.\n' > compiler-diagnostics.txt
+          fi
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alerta-ia-build-diagnostics
+          path: android-client/compiler-diagnostics.txt
+          if-no-files-found: error
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
