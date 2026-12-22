@@ -30,6 +30,12 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          accept-android-sdk-licenses: true
+
       - name: Install Android build dependencies
         run: |
           sudo apt-get update
@@ -62,7 +68,13 @@ jobs:
 
       - name: Build debug APK
         working-directory: android-client
-        run: yes | buildozer android debug
+        run: |
+          mkdir -p "$ANDROID_HOME/tools/bin"
+          printf '#!/bin/sh\nexec "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$@"\n' \
+            > "$ANDROID_HOME/tools/bin/sdkmanager"
+          chmod +x "$ANDROID_HOME/tools/bin/sdkmanager"
+          sed -i "/^android.api =/a android.sdk_path = $ANDROID_HOME" buildozer.spec
+          yes | buildozer android debug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

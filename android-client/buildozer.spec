@@ -16,6 +16,7 @@ android.minapi = 23
 android.archs = arm64-v8a
 android.add_src = src
 android.accept_sdk_license = True
+android.skip_update = True
 
 [buildozer]
 log_level = 2

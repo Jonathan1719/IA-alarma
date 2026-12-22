@@ -52,7 +52,7 @@ La base de datos se guarda en `datos/alertas.sqlite3` por defecto. El sistema de
 
 ## APK Android con Kivy y GitHub Actions
 
-El proyecto incluye un cliente Android Kivy en `android-client/` y un workflow Buildozer en `.github/workflows/build-android.yml`. Cuando subas el proyecto a un repositorio GitHub y ejecutes **Actions > Build Android APK**, el workflow compila un APK de depuración y lo publica como artefacto descargable de esa ejecución. El flujo usa Buildozer como en la app de calculadora; no compila el servidor Python dentro del APK.
+El proyecto incluye un cliente Android Kivy en `android-client/` y un workflow Buildozer en `.github/workflows/build-android.yml`. Cuando subas el proyecto a un repositorio GitHub y ejecutes **Actions > Build Android APK**, el workflow instala Android platform 35 y Build Tools 35.0.0 estables, compila un APK de depuración y lo publica como artefacto descargable de esa ejecución. El SDK se fija así para evitar que Buildozer seleccione versiones preliminares de Build Tools; no compila el servidor Python dentro del APK.
 
 Al abrir el APK, escribe únicamente el origen HTTPS del servidor desplegado, por ejemplo `https://mi-app.example.com`, sin `/login`, rutas, parámetros ni claves. La app web, las cuentas, alertas, chat y el detector OWLv2/PyTorch siguen ejecutándose en ese servidor; teléfono y administrador deben conectarse al mismo origen. El APK pide permisos Android para cámara, micrófono y ubicación. Mantén la app abierta para el monitoreo: Android puede pausarla en segundo plano o al cerrarla. El reconocimiento de voz en Android WebView depende de la versión del sistema y requiere validación en el teléfono; no dependas de él ni de las detecciones para una emergencia.
 
