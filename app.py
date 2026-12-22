@@ -796,12 +796,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with LIVE_SHARES_LOCK:
                 current_share = LIVE_SHARES.get(identity["email"])
-                active = current_share is share
-                too_fast = bool(active and current_share.get("jpeg")
-                                and time.time() - current_share["updated"] < 0.2)
-                if active and not too_fast:
-                    share["jpeg"] = jpeg
-                    share["updated"] = time.time()
+                active = current_share is not None and current_share is share
+                too_fast = False
+                if current_share is not None and current_share is share:
+                    too_fast = bool(current_share.get("jpeg")
+                                    and time.time() - current_share["updated"] < 0.2)
+                    if not too_fast:
+                        current_share["jpeg"] = jpeg
+                        current_share["updated"] = time.time()
             if not active:
                 self.reply(409, {"error": "La transmisión ya no está activa"})
                 return
